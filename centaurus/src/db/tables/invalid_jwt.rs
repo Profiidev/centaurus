@@ -18,7 +18,7 @@ impl<'db> InvalidJwtTable<'db> {
     Self { db }
   }
 
-  #[instrument(skip(self))]
+  #[instrument(skip(self, token))]
   pub async fn invalidate_jwt(
     &self,
     token: String,
@@ -42,7 +42,7 @@ impl<'db> InvalidJwtTable<'db> {
     Ok(())
   }
 
-  #[instrument(skip(self))]
+  #[instrument(skip(self, token))]
   pub async fn is_token_valid(&self, token: &str) -> Result<bool> {
     let res = invalid_jwt::Entity::find()
       .filter(invalid_jwt::Column::Token.eq(token))

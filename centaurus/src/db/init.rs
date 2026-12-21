@@ -24,7 +24,7 @@ impl Deref for Connection {
   }
 }
 
-#[instrument(skip(config))]
+#[instrument(skip(config, connection_url))]
 pub async fn init_db<M: MigratorTrait>(config: &DBConfig, connection_url: &str) -> Connection {
   let conn = create_connection(config, connection_url).await;
 
