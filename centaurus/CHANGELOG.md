@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.17.13] - 2026-12-21
+
+### 🐛 Bug Fixes
+
+- *(db)* Keep the database URL and session tokens out of the logs
+
+
+
 ## [0.17.12] - 2026-11-26
 
 ### 🚀 Features
