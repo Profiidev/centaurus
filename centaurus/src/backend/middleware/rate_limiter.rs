@@ -121,11 +121,19 @@ impl RateLimiter {
     }
   }
 
+  /// The strict limit of logins and other sensitive endpoints: a burst of 20 requests per client
+  /// IP, then one request every 10 seconds.
   pub fn create_limiter(&mut self) -> RateLimiterLayer {
+    self.create_limiter_with(Duration::from_secs(10), 20)
+  }
+
+  /// A limit of `burst` requests per client IP, refilled by one request every `period`. For
+  /// public endpoints that machines call often, e.g. image pulls.
+  pub fn create_limiter_with(&mut self, period: Duration, burst: u32) -> RateLimiterLayer {
     let conf = GovernorConfigBuilder::default()
       .key_extractor(self.key_extractor.clone())
-      .per_second(10)
-      .burst_size(20)
+      .period(period)
+      .burst_size(burst)
       .use_headers()
       .finish()
       .unwrap();
@@ -259,5 +267,13 @@ mod tests {
       limited,
       "a new X-Forwarded-For per request must not bypass the limit"
     );
+  }
+
+  #[test]
+  fn limiters_get_their_own_quota() {
+    let mut limiter = RateLimiter::default();
+    let _strict = limiter.create_limiter();
+    let _loose = limiter.create_limiter_with(Duration::from_millis(100), 200);
+    assert_eq!(limiter.cleaner.len(), 2);
   }
 }
