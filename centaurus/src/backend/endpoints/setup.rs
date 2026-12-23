@@ -115,10 +115,6 @@ async fn complete_setup(
   mut cookies: CookieJar,
   Json(payload): Json<SetupPayload>,
 ) -> Result<(CookieJar, Json<SetupResponse>)> {
-  if db.setup().is_setup().await? {
-    bail!(CONFLICT, "Setup has already been completed");
-  }
-
   if payload.admin_username.trim().is_empty() {
     bail!(BAD_REQUEST, "Admin username cannot be empty");
   }
@@ -134,8 +130,34 @@ async fn complete_setup(
     );
   };
 
+  // claimed before the slow hashing, so concurrent requests can not create a second admin
+  if !db.setup().try_claim().await? {
+    bail!(CONFLICT, "Setup has already been completed");
+  }
+  let admin = match create_setup_admin(&db, &state, payload, admin_group_id).await {
+    Ok(admin) => admin,
+    Err(e) => {
+      db.setup().release_claim().await?;
+      return Err(e);
+    }
+  };
+  info!("Setup completed, created admin user with ID {}", admin);
+
+  let cookie = jwt.create_token(admin)?;
+  cookies = cookies.add(cookie);
+  info!("Created post setup login token for admin user");
+
+  Ok((cookies, Json(SetupResponse { user: admin })))
+}
+
+async fn create_setup_admin(
+  db: &Connection,
+  state: &PasswordState,
+  payload: SetupPayload,
+  admin_group_id: Uuid,
+) -> Result<Uuid> {
   let salt = BASE64_STANDARD_NO_PAD.encode(generate_salt());
-  let hash = state.pw_hash(&salt, &payload.admin_password)?;
+  let hash = state.new_pw_hash(&salt, &payload.admin_password)?;
 
   let admin = db
     .user()
@@ -151,15 +173,7 @@ async fn complete_setup(
   db.group()
     .add_user_to_groups(admin, vec![admin_group_id])
     .await?;
-
-  db.setup().mark_completed().await?;
-  info!("Setup completed, created admin user with ID {}", admin);
-
-  let cookie = jwt.create_token(admin)?;
-  cookies = cookies.add(cookie);
-  info!("Created post setup login token for admin user");
-
-  Ok((cookies, Json(SetupResponse { user: admin })))
+  Ok(admin)
 }
 
 #[derive(Serialize, JsonSchema)]
@@ -224,8 +238,12 @@ async fn get_oidc_settings(
     sso_create_user
   );
 
+  let mut settings = res.settings;
+  // never sent back, like GET /settings/user
+  settings.oidc_client_secret = None;
+
   Ok(Json(OidcSetupResponse {
-    settings: res.settings,
+    settings,
     from_env: res.from_env,
     site_url: site.site_url,
   }))

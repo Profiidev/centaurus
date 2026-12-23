@@ -13,7 +13,8 @@ pub fn logging<F: Fn(&str) -> bool + Clone + Send + Sync + 'static>(
           let path = request.uri().path();
           span.record("http.target.path", path);
           if filter(path) {
-            tracing::info!("Received request: {} {}", request.method(), request.uri());
+            // the path only: query strings may carry secrets
+            tracing::info!("Received request: {} {}", request.method(), path);
           }
         })
         .on_response(
@@ -26,7 +27,7 @@ pub fn logging<F: Fn(&str) -> bool + Clone + Send + Sync + 'static>(
               tracing::info!(
                 "Response sent with status: {} {} in {:?}",
                 response.status(),
-                uri.0,
+                path,
                 latency
               );
             }
@@ -106,5 +107,49 @@ mod tests {
       .await
       .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
+  }
+
+  #[derive(Clone, Default)]
+  struct Captured(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+  impl std::io::Write for Captured {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+      self.0.lock().unwrap().extend_from_slice(buf);
+      Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+
+  #[tokio::test]
+  async fn test_logging_never_writes_the_query_string() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+      .with_writer(move || writer.clone())
+      .with_ansi(false)
+      .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let router = BackendRouter::new().route("/api/x", get(|| async { "ok" }));
+    let app = finish(logging(router, |path| path.starts_with("/api")));
+    let response = app
+      .oneshot(
+        Request::builder()
+          .uri("/api/x?token=secret-jwt")
+          .body(Body::empty())
+          .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let logs = String::from_utf8(captured.0.lock().unwrap().clone()).unwrap();
+    assert!(logs.contains("/api/x"), "request is logged: {logs}");
+    assert!(
+      !logs.contains("secret-jwt"),
+      "query leaked into logs: {logs}"
+    );
   }
 }

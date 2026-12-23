@@ -7,6 +7,7 @@ pub mod m3_user;
 pub mod m4_groups;
 pub mod m5_setup;
 pub mod m6_user_oidc_subject;
+pub mod m7_user_password_changed_at;
 
 pub struct Migrator;
 
@@ -21,6 +22,7 @@ impl MigratorTrait for Migrator {
       Box::new(m4_groups::Migration),
       Box::new(m5_setup::Migration),
       Box::new(m6_user_oidc_subject::Migration),
+      Box::new(m7_user_password_changed_at::Migration),
     ]
   }
 }

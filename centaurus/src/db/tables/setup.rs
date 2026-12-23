@@ -45,6 +45,28 @@ impl<'db> SetupTable<'db> {
     Ok(())
   }
 
+  /// Marks setup completed only if it was not yet, so exactly one of concurrent callers wins.
+  pub async fn try_claim(&self) -> Result<bool> {
+    self.get_setup().await?;
+    let res = setup::Entity::update_many()
+      .col_expr(setup::Column::Completed, Expr::value(true))
+      .filter(setup::Column::Id.eq(SETUP_ID))
+      .filter(setup::Column::Completed.eq(false))
+      .exec(self.db)
+      .await?;
+    Ok(res.rows_affected == 1)
+  }
+
+  /// Undoes a claim whose setup failed, so setup can be retried.
+  pub async fn release_claim(&self) -> Result<()> {
+    setup::Entity::update_many()
+      .col_expr(setup::Column::Completed, Expr::value(false))
+      .filter(setup::Column::Id.eq(SETUP_ID))
+      .exec(self.db)
+      .await?;
+    Ok(())
+  }
+
   pub async fn set_admin_group_created(&self, group_id: Uuid) -> Result<()> {
     let mut model = self.get_setup().await?.into_active_model();
     model.admin_group_created = Set(Some(group_id));
@@ -112,5 +134,19 @@ mod tests {
     table.set_admin_group_created(group2).await.unwrap();
     assert_eq!(table.get_admin_group_id().await.unwrap(), Some(group2));
     assert!(!table.is_setup().await.unwrap());
+  }
+
+  #[tokio::test]
+  async fn test_only_one_claim_wins() {
+    let conn = setup().await;
+    let table = SetupTable::new(&conn);
+
+    assert!(table.try_claim().await.unwrap());
+    assert!(!table.try_claim().await.unwrap());
+    assert!(table.is_setup().await.unwrap());
+
+    table.release_claim().await.unwrap();
+    assert!(!table.is_setup().await.unwrap());
+    assert!(table.try_claim().await.unwrap());
   }
 }

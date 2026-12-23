@@ -114,7 +114,9 @@ pub async fn init_pw_state(config: &AuthConfig, db: &Connection) -> PasswordStat
   };
 
   let pepper = config.auth_pepper.as_bytes().to_vec();
-  PasswordState::init(pepper, key).await
+  PasswordState::init(pepper, key)
+    .await
+    .with_min_length(config.auth_min_password_length)
 }
 
 #[cfg(all(test, feature = "endpoints"))]

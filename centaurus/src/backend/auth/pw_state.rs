@@ -13,15 +13,20 @@ pub struct PasswordState {
   key: PrivateKey,
   pub pub_key: String,
   pub pepper: Vec<u8>,
+  /// Shortest password accepted when one is set; logins do not check it.
+  pub min_length: usize,
 }
+
+pub const DEFAULT_MIN_PASSWORD_LENGTH: usize = 12;
 
 impl PasswordState {
   pub fn decrypt(&self, message: &[u8]) -> Result<Vec<u8>> {
     Ok(self.key.decrypt(Pkcs1v15Encrypt, message)?)
   }
 
+  /// The plain password of a base64'd, RSA-encrypted one as the frontend sends it.
   #[instrument(skip(self, password))]
-  pub fn pw_hash(&self, salt: &str, password: &str) -> Result<String> {
+  pub fn decrypt_password(&self, password: &str) -> Result<String> {
     use http::StatusCode;
 
     use crate::error::ErrorReportStatusExt;
@@ -33,9 +38,39 @@ impl PasswordState {
       .key
       .decrypt(Pkcs1v15Encrypt, &bytes)
       .status(StatusCode::BAD_REQUEST)?;
-    let password = String::from_utf8_lossy(&pw_bytes).to_string();
+    Ok(String::from_utf8_lossy(&pw_bytes).to_string())
+  }
 
+  #[instrument(skip(self, password))]
+  pub fn pw_hash(&self, salt: &str, password: &str) -> Result<String> {
+    self.pw_hash_raw(salt, &self.decrypt_password(password)?)
+  }
+
+  /// Rejects a plain password shorter than `min_length` with 400.
+  pub fn check_length(&self, password: &str) -> Result<()> {
+    if password.chars().count() < self.min_length {
+      crate::bail!(
+        BAD_REQUEST,
+        format!(
+          "Password must be at least {} characters long",
+          self.min_length
+        )
+      );
+    }
+    Ok(())
+  }
+
+  /// Like `pw_hash`, for a password being set: it must be at least `min_length` long.
+  #[instrument(skip(self, password))]
+  pub fn new_pw_hash(&self, salt: &str, password: &str) -> Result<String> {
+    let password = self.decrypt_password(password)?;
+    self.check_length(&password)?;
     self.pw_hash_raw(salt, &password)
+  }
+
+  pub fn with_min_length(mut self, min_length: usize) -> Self {
+    self.min_length = min_length;
+    self
   }
 
   #[instrument(skip(self, password))]
@@ -56,6 +91,7 @@ impl PasswordState {
       key,
       pub_key,
       pepper,
+      min_length: DEFAULT_MIN_PASSWORD_LENGTH,
     }
   }
 }
@@ -141,5 +177,31 @@ mod tests {
     let key = PrivateKey::new(&mut rng, 1024).unwrap();
     let state = PasswordState::init(vec![1], key).await;
     assert!(state.pw_hash("c2FsdHNhbHQ", "!!!not base64!!!").is_err());
+  }
+
+  #[tokio::test]
+  async fn test_new_pw_hash_enforces_min_length() {
+    let mut rng = SysRng;
+    let key = PrivateKey::new(&mut rng, 1024).unwrap();
+    let pub_key = PublicKey::from(&key);
+    let state = PasswordState::init(vec![7], key).await.with_min_length(12);
+    let enc = |pw: &[u8]| {
+      BASE64_STANDARD.encode(pub_key.encrypt(&mut SysRng, Pkcs1v15Encrypt, pw).unwrap())
+    };
+
+    assert!(
+      state
+        .new_pw_hash("c2FsdHNhbHQ", &enc(b"elevenchars"))
+        .is_err()
+    );
+    assert!(state.new_pw_hash("c2FsdHNhbHQ", &enc(b"")).is_err());
+    assert_eq!(
+      state
+        .new_pw_hash("c2FsdHNhbHQ", &enc(b"twelve-chars"))
+        .unwrap(),
+      state.pw_hash_raw("c2FsdHNhbHQ", "twelve-chars").unwrap()
+    );
+    // logins still work with old, shorter passwords
+    assert!(state.pw_hash("c2FsdHNhbHQ", &enc(b"short")).is_ok());
   }
 }

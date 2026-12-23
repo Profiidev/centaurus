@@ -18,7 +18,15 @@ pub struct BaseConfig {
   pub log_level: LevelFilter,
 
   pub allowed_origins: String,
+
+  /// Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` is trusted for rate
+  /// limiting. Requests from anywhere else are limited by their own address.
+  pub trusted_proxies: String,
 }
+
+/// Private and loopback ranges: in a cluster or compose setup the proxy is one of them.
+pub const DEFAULT_TRUSTED_PROXIES: &str =
+  "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.0/8,::1/128,fc00::/7";
 
 impl Default for BaseConfig {
   fn default() -> Self {
@@ -26,6 +34,7 @@ impl Default for BaseConfig {
       port: 8000,
       log_level: LevelFilter::INFO,
       allowed_origins: "".to_string(),
+      trusted_proxies: DEFAULT_TRUSTED_PROXIES.to_string(),
     }
   }
 }

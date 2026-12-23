@@ -9,6 +9,7 @@ use dashmap::DashMap;
 use rand::{RngExt, distr::Uniform};
 use schemars::JsonSchema;
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 use tokio::spawn;
 use uuid::Uuid;
 
@@ -92,11 +93,15 @@ async fn change_user_email<T: UpdateMessage>(
   Ok(())
 }
 
+/// Wrong codes after which a change request is dropped and has to be started again.
+const MAX_CODE_ATTEMPTS: u8 = 5;
+
 struct ChangeInfo {
   new_email: String,
   new_code: String,
   old_code: String,
   created: Instant,
+  failed_attempts: u8,
 }
 
 #[derive(Clone, FromRequestParts, OperationIo)]
@@ -125,6 +130,28 @@ impl EmailChangeState {
   }
 }
 
+#[cfg(test)]
+impl EmailChangeState {
+  pub(crate) fn insert_for_test(
+    &self,
+    user: Uuid,
+    new_email: &str,
+    old_code: &str,
+    new_code: &str,
+  ) {
+    self.changes.insert(
+      user,
+      ChangeInfo {
+        new_email: new_email.into(),
+        new_code: new_code.into(),
+        old_code: old_code.into(),
+        created: Instant::now(),
+        failed_attempts: 0,
+      },
+    );
+  }
+}
+
 #[derive(Deserialize, JsonSchema)]
 struct EmailChange {
   new_email: String,
@@ -147,6 +174,7 @@ async fn start_email_change(
     new_code: gen_code(),
     old_code: gen_code(),
     created: Instant::now(),
+    failed_attempts: 0,
   };
 
   let user = db.user().get_user_by_id(auth.user_id).await?;
@@ -190,16 +218,20 @@ async fn confirm_email_change<T: UpdateMessage>(
   updater: Updater<T>,
   Json(req): Json<EmailChangeConfirm>,
 ) -> Result<()> {
-  let Some(change) = state.changes.get(&auth.user_id) else {
+  let Some(mut change) = state.changes.get_mut(&auth.user_id) else {
     bail!(NOT_FOUND, "No email change request found");
   };
 
-  if change.old_code != req.old_code {
-    bail!(FORBIDDEN, "Invalid confirmation code for current email");
-  }
-
-  if change.new_code != req.new_code {
-    bail!(UNAUTHORIZED, "Invalid confirmation code for new email");
+  // both codes are checked together with one answer, so neither can be guessed on its own
+  let old_ok = change.old_code.as_bytes().ct_eq(req.old_code.as_bytes());
+  let new_ok = change.new_code.as_bytes().ct_eq(req.new_code.as_bytes());
+  if !bool::from(old_ok & new_ok) {
+    change.failed_attempts += 1;
+    if change.failed_attempts >= MAX_CODE_ATTEMPTS {
+      drop(change);
+      state.changes.remove(&auth.user_id);
+    }
+    bail!(UNAUTHORIZED, "Invalid confirmation code");
   }
 
   db.user()

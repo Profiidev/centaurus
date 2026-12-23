@@ -70,9 +70,16 @@ async fn avatar(
   _auth: JwtAuth,
   Path(path): Path<AvatarPath>,
   db: Connection,
-) -> Result<std::result::Result<Vec<u8>, StatusCode>> {
+) -> Result<std::result::Result<([(http::HeaderName, &'static str); 2], Vec<u8>), StatusCode>> {
   let Some(data) = db.user().get_user_avatar(path.uuid).await? else {
     return Ok(Err(StatusCode::NOT_FOUND));
   };
-  Ok(Ok(data))
+  // avatars are always stored as WebP; nosniff stops browsers from guessing anything else
+  Ok(Ok((
+    [
+      (http::header::CONTENT_TYPE, "image/webp"),
+      (http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+    ],
+    data,
+  )))
 }

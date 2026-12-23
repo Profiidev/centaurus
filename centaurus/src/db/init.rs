@@ -142,6 +142,31 @@ mod tests {
   }
 
   #[tokio::test]
+  async fn test_sqlite_enforces_foreign_keys_on_every_connection() {
+    use sea_orm::ConnectionTrait;
+
+    let config = DBConfig {
+      database_min_connections: 3,
+      database_max_connections: 3,
+      ..Default::default()
+    };
+    let path = std::env::temp_dir().join(format!("centaurus-fk-{}.db", uuid::Uuid::new_v4()));
+    let conn = connect_db(&config, &format!("sqlite://{}?mode=rwc", path.display())).await;
+    // several queries in parallel so more than one pooled connection answers
+    let checks = (0..6).map(|_| {
+      conn.query_one_raw(Statement::from_string(
+        DatabaseBackend::Sqlite,
+        "PRAGMA foreign_keys;".to_string(),
+      ))
+    });
+    for row in futures_util::future::join_all(checks).await {
+      let on: i32 = row.unwrap().unwrap().try_get_by_index(0).unwrap();
+      assert_eq!(on, 1, "foreign keys must be enforced on every connection");
+    }
+    let _ = std::fs::remove_file(path);
+  }
+
+  #[tokio::test]
   async fn test_init_db_runs_migrations() {
     use crate::db::migrations::Migrator;
     use sea_orm::EntityTrait;

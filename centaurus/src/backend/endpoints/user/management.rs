@@ -152,7 +152,7 @@ async fn create_user<T: UpdateMessage>(
 
   let password = if mailer.is_active().await {
     let mut rng = rand::rng();
-    (0..12)
+    (0..state.min_length.max(12))
       .map(|_| {
         let idx = rng.random_range(0..CHARSET.len());
         CHARSET[idx] as char
@@ -161,7 +161,9 @@ async fn create_user<T: UpdateMessage>(
   } else if let Some(pw) = req.password {
     let bytes = BASE64_STANDARD.decode(pw).status(StatusCode::BAD_REQUEST)?;
     let pw_bytes = state.decrypt(&bytes).status(StatusCode::BAD_REQUEST)?;
-    String::from_utf8_lossy(&pw_bytes).to_string()
+    let pw = String::from_utf8_lossy(&pw_bytes).to_string();
+    state.check_length(&pw)?;
+    pw
   } else {
     bail!(
       BAD_REQUEST,
@@ -346,7 +348,7 @@ async fn reset_user_password(
     bail!(BAD_REQUEST, "Cannot reset password for an OIDC user");
   }
 
-  let hash = state.pw_hash(&user.salt, &req.new_password)?;
+  let hash = state.new_pw_hash(&user.salt, &req.new_password)?;
   db.user().update_user_password(req.uuid, hash).await?;
 
   Ok(())
@@ -375,7 +377,7 @@ async fn convert_oidc_user<T: UpdateMessage>(
     bail!(BAD_REQUEST, "Cannot convert a non-OIDC user");
   }
 
-  let hash = state.pw_hash(&user.salt, &req.new_password)?;
+  let hash = state.new_pw_hash(&user.salt, &req.new_password)?;
   db.user().update_user_password(req.uuid, hash).await?;
   db.user().to_local_user(req.uuid).await?;
 

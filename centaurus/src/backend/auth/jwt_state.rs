@@ -32,6 +32,9 @@ use crate::{
 
 pub const JWT_COOKIE_NAME: &str = "centaurus_jwt";
 
+/// Issued-at claim, kept in `additional_claims` so `JwtClaims` stays constructible as before.
+pub const IAT_CLAIM: &str = "iat";
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct JwtClaims {
   pub exp: i64,
@@ -61,8 +64,12 @@ impl JwtState {
   pub fn create_raw_token_custom(
     &self,
     uuid: Uuid,
-    additional_claims: HashMap<String, serde_json::Value>,
+    mut additional_claims: HashMap<String, serde_json::Value>,
   ) -> Result<String> {
+    // lets a password change revoke all tokens issued before it
+    additional_claims
+      .entry(IAT_CLAIM.to_string())
+      .or_insert(Utc::now().timestamp().into());
     let exp = Utc::now()
       .checked_add_signed(Duration::seconds(self.exp))
       .ok_or(Error::from(ErrorKind::ExpiredSignature))?
@@ -227,12 +234,15 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_create_raw_token_has_empty_additional_claims() {
+  async fn test_create_raw_token_only_adds_issued_at() {
     // The plain constructor delegates to the custom one with an empty map.
     let state = test_state().await;
+    let before = Utc::now().timestamp();
     let token = state.create_raw_token(Uuid::now_v7()).unwrap();
     let claims = state.validate_token(&token).unwrap();
-    assert!(claims.additional_claims.is_empty());
+    assert_eq!(claims.additional_claims.len(), 1);
+    let iat = claims.additional_claims[IAT_CLAIM].as_i64().unwrap();
+    assert!(iat >= before && iat <= Utc::now().timestamp());
   }
 
   #[tokio::test]
@@ -248,7 +258,9 @@ mod tests {
 
     assert_eq!(claims.sub, uuid);
     assert_eq!(claims.iss, state.iss);
-    assert_eq!(claims.additional_claims, extra);
+    let mut got = claims.additional_claims;
+    assert!(got.remove(IAT_CLAIM).is_some());
+    assert_eq!(got, extra);
   }
 
   #[tokio::test]

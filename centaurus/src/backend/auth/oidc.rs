@@ -34,7 +34,7 @@ use base64::{Engine, prelude::BASE64_URL_SAFE_NO_PAD};
 use dashmap::DashMap;
 use http::StatusCode;
 use jsonwebtoken::{
-  DecodingKey, Validation,
+  Algorithm, DecodingKey, Validation,
   jwk::{AlgorithmParameters, JwkSet},
 };
 use rand::seq::IndexedRandom;
@@ -66,6 +66,15 @@ pub fn router<T: UpdateMessage>(rate_limiter: &mut RateLimiter) -> BackendRouter
 }
 
 type State = (Instant, Option<String>, Option<String>);
+
+/// How long a login attempt may take between `/url` and `/callback`.
+const LOGIN_TIMEOUT: Duration = Duration::from_secs(600);
+#[cfg(feature = "avatar")]
+const MAX_AVATAR_BYTES: usize = 5 * 1024 * 1024;
+
+fn fresh(created: Instant) -> bool {
+  created.elapsed() < LOGIN_TIMEOUT
+}
 
 /// Callback url registered at the provider. Consumers mount the auth router at `/api/auth`.
 fn redirect_uri(site: &SiteConfig) -> Result<String> {
@@ -194,16 +203,10 @@ impl OidcState {
       let state = state.clone();
       async move {
         let cleanup_interval = Duration::from_secs(600);
-        let expiration_duration = Duration::from_secs(600);
         loop {
           sleep(cleanup_interval).await;
-          let now = Instant::now();
-          state
-            .nonce
-            .retain(|_, &mut instant| now.duration_since(instant) < expiration_duration);
-          state
-            .state
-            .retain(|_, &mut (instant, _, _)| now.duration_since(instant) < expiration_duration);
+          state.nonce.retain(|_, &mut instant| fresh(instant));
+          state.state.retain(|_, &mut (instant, _, _)| fresh(instant));
         }
       }
     });
@@ -317,8 +320,12 @@ impl OidcConfig {
 }
 
 impl OidcConfig {
-  /// Validates the id_token and returns its `sub` claim.
-  async fn validate_jwk(&self, token: &str, nonce_map: &DashMap<Uuid, Instant>) -> Result<String> {
+  /// Validates the id_token and returns its `sub` claim and whether it marks the email verified.
+  async fn validate_jwk(
+    &self,
+    token: &str,
+    nonce_map: &DashMap<Uuid, Instant>,
+  ) -> Result<(String, bool)> {
     let header = jsonwebtoken::decode_header(token)?;
 
     let Some(kid) = header.kid else {
@@ -337,11 +344,27 @@ impl OidcConfig {
       }
     };
 
+    // the key decides the algorithm, the token header must not
+    let alg = match jwk.common.key_algorithm {
+      Some(alg) => Algorithm::try_from(alg).status(StatusCode::INTERNAL_SERVER_ERROR)?,
+      None => header.alg,
+    };
+    if !matches!(
+      alg,
+      Algorithm::RS256
+        | Algorithm::RS384
+        | Algorithm::RS512
+        | Algorithm::PS256
+        | Algorithm::PS384
+        | Algorithm::PS512
+    ) {
+      bail!(INTERNAL_SERVER_ERROR, "Unsupported id_token algorithm");
+    }
+
     let validation = {
-      let mut validation = Validation::new(header.alg);
+      let mut validation = Validation::new(alg);
       validation.set_audience(std::slice::from_ref(&self.client_id));
       validation.set_issuer(&[&self.issuer]);
-      validation.validate_exp = false;
       validation
     };
 
@@ -358,7 +381,10 @@ impl OidcConfig {
     else {
       bail!(INTERNAL_SERVER_ERROR, "Missing nonce in JWK claims");
     };
-    if nonce_map.remove(&nonce).is_none() {
+    if !nonce_map
+      .remove(&nonce)
+      .is_some_and(|(_, created)| fresh(created))
+    {
       bail!(INTERNAL_SERVER_ERROR, "Invalid nonce");
     }
 
@@ -366,7 +392,7 @@ impl OidcConfig {
       bail!(INTERNAL_SERVER_ERROR, "Missing sub in id_token claims");
     };
 
-    Ok(sub.to_string())
+    Ok((sub.to_string(), email_verified(&data.claims)))
   }
 }
 
@@ -588,7 +614,11 @@ async fn check_code<T: UpdateMessage>(
     ));
   };
 
-  let Some((_, (_, code_verifier, redirect_to))) = oidc_state.state.remove(&state) else {
+  let Some((_, (_, code_verifier, redirect_to))) = oidc_state
+    .state
+    .remove(&state)
+    .filter(|(_, (created, _, _))| fresh(*created))
+  else {
     return Ok((
       "/login".to_string(),
       Some("invalid_state".to_string()),
@@ -650,7 +680,8 @@ async fn check_code<T: UpdateMessage>(
   }
 
   let res: TokenRes = res.json().await?;
-  let id_token_sub = config.validate_jwk(&res.id_token, nonce_map).await?;
+  let (id_token_sub, id_token_email_verified) =
+    config.validate_jwk(&res.id_token, nonce_map).await?;
   // OIDC Core 5.3.1: the UserInfo endpoint is called with the access token.
   let token = res.access_token;
 
@@ -685,7 +716,12 @@ async fn check_code<T: UpdateMessage>(
 
   let redirect_to = redirect_to.unwrap_or("/".to_string());
 
-  if let Some(user) = db.user().resolve_oidc_user(&res.sub, &res.email).await? {
+  let verified = id_token_email_verified || email_verified(&res.extra);
+  if let Some(user) = db
+    .user()
+    .resolve_oidc_user(&res.sub, &res.email, verified)
+    .await?
+  {
     sync_oidc_user(user.id, &res, &config, db, token, updater).await?;
 
     debug!("OIDC user authenticated: {}", user.id);
@@ -698,6 +734,15 @@ async fn check_code<T: UpdateMessage>(
     return Ok((
       "/login".to_string(),
       Some("user_not_found".to_string()),
+      cookies,
+    ));
+  }
+
+  // a local account owns this email but could not be linked, e.g. because the email is unverified
+  if db.user().try_get_user_by_email(&res.email).await?.is_some() {
+    return Ok((
+      "/login".to_string(),
+      Some("email_in_use".to_string()),
       cookies,
     ));
   }
@@ -742,6 +787,15 @@ async fn check_code<T: UpdateMessage>(
   Ok((redirect_to, None, cookies))
 }
 
+/// Whether the claims mark the email as verified. Some providers send the flag as a string.
+fn email_verified(claims: &HashMap<String, serde_json::Value>) -> bool {
+  match claims.get("email_verified") {
+    Some(serde_json::Value::Bool(verified)) => *verified,
+    Some(serde_json::Value::String(verified)) => verified == "true",
+    _ => false,
+  }
+}
+
 impl AuthInfo {
   pub fn groups(&self, group_claim: &str) -> Vec<String> {
     if let Some(groups) = self.extra.get(group_claim) {
@@ -783,7 +837,7 @@ async fn sync_oidc_user<T: UpdateMessage>(
       auth.picture.clone(),
       db.clone(),
       token,
-      config.client.clone(),
+      config.clone(),
       updater,
     )
     .await;
@@ -823,28 +877,52 @@ async fn sync_groups<T: UpdateMessage>(
   Ok(())
 }
 
+/// Whether the access token may be sent along to fetch `picture`: only to the provider itself.
+#[cfg(feature = "avatar")]
+fn picture_gets_token(picture: &Url, userinfo: &Url, issuer: &str) -> bool {
+  let issuer = Url::parse(issuer).ok();
+  let host = picture.host_str();
+  host.is_some()
+    && (host == userinfo.host_str() || host == issuer.as_ref().and_then(|i| i.host_str()))
+}
+
 #[cfg(feature = "avatar")]
 async fn sync_image<T: UpdateMessage>(
   user: Uuid,
   picture: Option<String>,
   db: Connection,
   access_token: String,
-  client: Client,
+  config: OidcConfig,
   updater: Updater<T>,
 ) {
-  let Some(picture) = picture else {
+  let Some(picture) = picture.and_then(|p| Url::parse(&p).ok()) else {
     return;
   };
+  if !matches!(picture.scheme(), "http" | "https") {
+    return;
+  }
 
   spawn(async move {
-    let req = client.get(picture).bearer_auth(access_token).build()?;
-    let res = client.execute(req).await?;
+    let mut req = config.client.get(picture.clone());
+    if picture_gets_token(&picture, &config.userinfo_endpoint, &config.issuer) {
+      req = req.bearer_auth(access_token);
+    }
+    let mut res = req.send().await?;
     if !res.status().is_success() {
       return Result::Ok(());
     }
 
-    let bytes = res.bytes().await?;
-    db.user().update_user_avatar(user, bytes.to_vec()).await?;
+    let mut bytes = Vec::new();
+    while let Some(chunk) = res.chunk().await? {
+      bytes.extend_from_slice(&chunk);
+      if bytes.len() > MAX_AVATAR_BYTES {
+        warn!("OIDC avatar of user {user} exceeds {MAX_AVATAR_BYTES} bytes, skipped");
+        return Ok(());
+      }
+    }
+    // stored and served as WebP only, whatever the provider sent
+    let avatar = crate::db::tables::user::avatar_webp(&bytes)?;
+    db.user().update_user_avatar(user, avatar).await?;
 
     updater.send_to(user, T::user(user)).await;
 
@@ -1048,6 +1126,20 @@ mod tests {
     id_token_sub: &str,
     redirect_to: Option<&str>,
   ) -> String {
+    try_oidc_callback(conn, idp, create_user, id_token_sub, redirect_to, json!({}))
+      .await
+      .unwrap()
+  }
+
+  /// Like `run_oidc_callback`, `extra_claims` are merged into the id_token claims.
+  async fn try_oidc_callback(
+    conn: &Connection,
+    idp: &SigningIdp,
+    create_user: bool,
+    id_token_sub: &str,
+    redirect_to: Option<&str>,
+    extra_claims: serde_json::Value,
+  ) -> Result<String> {
     use jsonwebtoken::{Algorithm, Header, encode};
 
     let oidc_settings = OidcSettings {
@@ -1080,13 +1172,16 @@ mod tests {
     let nonce = *state.nonce.iter().next().unwrap().key();
 
     let exp = chrono::Utc::now().timestamp() + 3600;
-    let claims = json!({
+    let mut claims = json!({
       "iss": idp.base,
       "aud": "client",
       "sub": id_token_sub,
       "nonce": nonce.to_string(),
       "exp": exp,
     });
+    for (key, value) in extra_claims.as_object().unwrap() {
+      claims[key] = value.clone();
+    }
     let mut header = Header::new(Algorithm::RS256);
     header.kid = Some("test".into());
     *idp.token_slot.lock().unwrap() = encode(&header, &claims, &idp.enc_key).unwrap();
@@ -1105,17 +1200,168 @@ mod tests {
       jwt,
       updater,
     )
+    .await?;
+
+    Ok(
+      out
+        .into_response()
+        .headers()
+        .get(LOCATION)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_string(),
+    )
+  }
+
+  #[tokio::test]
+  async fn test_callback_rejects_expired_id_token() {
+    let conn = db().await;
+    let idp = signing_idp(json!({
+      "sub": "subject-1",
+      "email": "oidc@example.com",
+      "name": "OIDC User"
+    }))
+    .await;
+    let expired = chrono::Utc::now().timestamp() - 3600;
+    let res = try_oidc_callback(
+      &conn,
+      &idp,
+      true,
+      "subject-1",
+      None,
+      json!({ "exp": expired }),
+    )
+    .await;
+    assert!(res.is_err(), "expired id_token must be rejected");
+    assert!(
+      conn
+        .user()
+        .try_get_user_by_email("oidc@example.com")
+        .await
+        .unwrap()
+        .is_none()
+    );
+  }
+
+  #[tokio::test]
+  async fn test_callback_unverified_email_does_not_take_over_local_user() {
+    let conn = db().await;
+    let user_id = conn
+      .user()
+      .create_user(
+        "local".into(),
+        "local@example.com".into(),
+        "pw".into(),
+        "salt".into(),
+        false,
+        None,
+      )
+      .await
+      .unwrap();
+
+    let idp = signing_idp(json!({
+      "sub": "attacker",
+      "email": "local@example.com",
+      "name": "Attacker"
+    }))
+    .await;
+    let loc = run_oidc_callback(&conn, &idp, true, "attacker", None).await;
+    assert!(
+      loc.contains("error=email_in_use"),
+      "expected email_in_use, got {loc}"
+    );
+    let user = conn.user().get_user_by_id(user_id).await.unwrap();
+    assert_eq!(user.oidc_subject, None);
+    assert_eq!(user.name, "local");
+  }
+
+  #[tokio::test]
+  async fn test_callback_email_verified_in_id_token_links() {
+    let conn = db().await;
+    let user_id = conn
+      .user()
+      .create_user(
+        "local".into(),
+        "local@example.com".into(),
+        "pw".into(),
+        "salt".into(),
+        false,
+        None,
+      )
+      .await
+      .unwrap();
+
+    let idp = signing_idp(json!({
+      "sub": "subject-1",
+      "email": "local@example.com",
+      "name": "OIDC User"
+    }))
+    .await;
+    let loc = try_oidc_callback(
+      &conn,
+      &idp,
+      false,
+      "subject-1",
+      None,
+      json!({ "email_verified": true }),
+    )
     .await
     .unwrap();
+    assert!(!loc.contains("error="), "unexpected error redirect: {loc}");
+    let user = conn.user().get_user_by_id(user_id).await.unwrap();
+    assert_eq!(user.oidc_subject, Some("subject-1".into()));
+  }
 
-    out
-      .into_response()
-      .headers()
-      .get(LOCATION)
-      .unwrap()
-      .to_str()
-      .unwrap()
-      .to_string()
+  #[cfg(feature = "avatar")]
+  #[test]
+  fn test_picture_gets_token_only_on_provider_hosts() {
+    let userinfo = Url::parse("https://idp.example/userinfo").unwrap();
+    let issuer = "https://login.example/realm";
+    let url = |u: &str| Url::parse(u).unwrap();
+    assert!(picture_gets_token(
+      &url("https://idp.example/me.png"),
+      &userinfo,
+      issuer
+    ));
+    assert!(picture_gets_token(
+      &url("https://login.example/a.png"),
+      &userinfo,
+      issuer
+    ));
+    assert!(!picture_gets_token(
+      &url("https://evil.example/a.png"),
+      &userinfo,
+      issuer
+    ));
+    assert!(!picture_gets_token(
+      &url("https://idp.example.evil/a.png"),
+      &userinfo,
+      issuer
+    ));
+    assert!(!picture_gets_token(
+      &url("http://169.254.169.254/latest"),
+      &userinfo,
+      issuer
+    ));
+  }
+
+  #[test]
+  fn test_email_verified_accepts_bool_and_string() {
+    let claims = |v: serde_json::Value| HashMap::from([("email_verified".to_string(), v)]);
+    assert!(email_verified(&claims(json!(true))));
+    assert!(email_verified(&claims(json!("true"))));
+    assert!(!email_verified(&claims(json!(false))));
+    assert!(!email_verified(&claims(json!("false"))));
+    assert!(!email_verified(&HashMap::new()));
+  }
+
+  #[test]
+  fn test_fresh_expires_after_login_timeout() {
+    assert!(fresh(Instant::now()));
+    if let Some(old) = Instant::now().checked_sub(LOGIN_TIMEOUT + Duration::from_secs(1)) {
+      assert!(!fresh(old));
+    }
   }
 
   #[tokio::test]
@@ -1834,7 +2080,8 @@ mod tests {
     let idp = signing_idp(json!({
       "sub": "subject-1",
       "email": "oidc@example.com",
-      "name": "OIDC User"
+      "name": "OIDC User",
+      "email_verified": true
     }))
     .await;
     let loc = run_oidc_callback(&conn, &idp, false, "subject-1", None).await;
@@ -1864,7 +2111,8 @@ mod tests {
     let idp = signing_idp(json!({
       "sub": "subject-1",
       "email": "local@example.com",
-      "name": "OIDC User"
+      "name": "OIDC User",
+      "email_verified": true
     }))
     .await;
     let loc = run_oidc_callback(&conn, &idp, false, "subject-1", None).await;

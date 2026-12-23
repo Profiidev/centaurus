@@ -6,16 +6,18 @@ use std::io::Cursor;
 
 use aide::axum::ApiRouter;
 use axum::Json;
+use axum_extra::extract::CookieJar;
 #[cfg(feature = "avatar")]
 use base64::prelude::*;
 use schemars::JsonSchema;
 use serde::Deserialize;
+use subtle::ConstantTimeEq;
 
 #[cfg(feature = "avatar")]
 use crate::error::ErrorReportStatusExt;
 use crate::{
   backend::{
-    auth::{jwt_auth::JwtAuth, pw_state::PasswordState},
+    auth::{jwt_auth::JwtAuth, jwt_state::JwtState, pw_state::PasswordState},
     endpoints::{
       user::email::{confirm_email_change_route, start_email_change_route},
       websocket::state::{UpdateMessage, Updater},
@@ -31,9 +33,9 @@ pub fn router<T: UpdateMessage>(rate_limiter: &mut RateLimiter) -> ApiRouter {
   let router = ApiRouter::new()
     .api_route("/password", update_password_route())
     .api_route("/email_change_start", start_email_change_route())
+    .api_route("/email_change_confirm", confirm_email_change_route::<T>())
     .layer(rate_limiter.create_limiter())
-    .api_route("/update", update_account_route::<T>())
-    .api_route("/email_change_confirm", confirm_email_change_route::<T>());
+    .api_route("/update", update_account_route::<T>());
 
   #[cfg(feature = "avatar")]
   {
@@ -130,8 +132,10 @@ async fn update_password(
   auth: JwtAuth,
   db: Connection,
   state: PasswordState,
+  jwt: JwtState,
+  cookies: CookieJar,
   Json(data): Json<PasswordUpdate>,
-) -> Result<()> {
+) -> Result<CookieJar> {
   let user = db.user().get_user_by_id(auth.user_id).await?;
 
   if user.oidc_user {
@@ -139,13 +143,14 @@ async fn update_password(
   }
 
   let old_hash = state.pw_hash(&user.salt, &data.old_password)?;
-  if old_hash != user.password {
+  if !bool::from(old_hash.as_bytes().ct_eq(user.password.as_bytes())) {
     bail!(FORBIDDEN, "Old password is incorrect");
   }
 
-  let new_hash = state.pw_hash(&user.salt, &data.new_password)?;
+  let new_hash = state.new_pw_hash(&user.salt, &data.new_password)?;
   db.user()
     .update_user_password(auth.user_id, new_hash)
     .await?;
-  Ok(())
+  // the change revokes all older tokens, this session gets a fresh one
+  Ok(cookies.add(jwt.create_token(auth.user_id)?))
 }

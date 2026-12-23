@@ -60,6 +60,8 @@ struct TestApp {
   jwt: JwtState,
   pw: PasswordState,
   pw_pub: PublicKey,
+  email_changes: EmailChangeState,
+  resets: ResetPasswordState,
 }
 
 impl TestApp {
@@ -78,6 +80,8 @@ impl TestApp {
     let (update_state, updater) = UpdateState::<TestMsg>::init().await;
     let oidc = OidcState::new(&conn, None).await;
     let mailer = Mailer::new(MailSettings::default()).await;
+    let email_changes = EmailChangeState::init();
+    let resets = ResetPasswordState::default();
 
     let mut rl = RateLimiter::default();
     let api: ApiRouter = ApiRouter::new()
@@ -96,8 +100,8 @@ impl TestApp {
       .layer(Extension(oidc))
       .layer(Extension(update_state))
       .layer(Extension(updater))
-      .layer(Extension(EmailChangeState::init()))
-      .layer(Extension(ResetPasswordState::default()))
+      .layer(Extension(email_changes.clone()))
+      .layer(Extension(resets.clone()))
       .layer(Extension(mailer))
       .layer(Extension(SiteConfig::default()))
       .layer(Extension(UserSettings::default()))
@@ -122,6 +126,8 @@ impl TestApp {
       jwt,
       pw,
       pw_pub,
+      email_changes,
+      resets,
     }
   }
 
@@ -261,7 +267,7 @@ async fn setup_flow_on_postgres() {
     .set_admin_group_created(group)
     .await
     .unwrap();
-  let pw = app.encrypt("admin-pw");
+  let pw = app.encrypt("admin-password");
   let (status, body) = app
     .send(
       Method::POST,
@@ -281,7 +287,7 @@ async fn setup_flow_on_postgres() {
 #[tokio::test]
 async fn setup_complete_flow_and_invariants() {
   let app = TestApp::new().await;
-  let pw = app.encrypt("admin-pw");
+  let pw = app.encrypt("admin-password");
 
   // No admin group yet → internal error.
   let (status, _) = app
@@ -363,6 +369,100 @@ async fn setup_oidc_settings_gate_on_completion() {
   assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn setup_oidc_settings_never_return_client_secret() {
+  let app = TestApp::new().await;
+  app
+    .conn
+    .settings()
+    .save_settings(&UserSettings {
+      oidc_client_id: Some("id".into()),
+      oidc_client_secret: Some("top-secret".into()),
+      ..Default::default()
+    })
+    .await
+    .unwrap();
+
+  let (status, body) = app.send(Method::GET, "/setup/oidc", None, None).await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(body["settings"]["oidc_client_id"], json!("id"));
+  assert_eq!(body["settings"]["oidc_client_secret"], Value::Null);
+  assert!(!body.to_string().contains("top-secret"));
+}
+
+#[tokio::test]
+async fn setup_concurrent_completion_creates_one_admin() {
+  let app = TestApp::new().await;
+  let group = app.conn.group().create_group("Admin".into()).await.unwrap();
+  app
+    .conn
+    .setup()
+    .set_admin_group_created(group)
+    .await
+    .unwrap();
+
+  let app = &app;
+  let requests = (0..5).map(|i| {
+    let pw = app.encrypt("admin-password");
+    let body = json!({"admin_username":format!("admin{i}"),"admin_password":pw,"admin_email":format!("a{i}@x.com")});
+    async move { app.send(Method::POST, "/setup", None, Some(body)).await.0 }
+  });
+  let statuses = futures_util::future::join_all(requests).await;
+  assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+  assert!(
+    statuses
+      .iter()
+      .all(|s| *s == StatusCode::OK || *s == StatusCode::CONFLICT)
+  );
+  assert_eq!(
+    app
+      .conn
+      .group()
+      .get_group_users_ids(group)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+}
+
+#[tokio::test]
+async fn setup_failure_releases_the_claim() {
+  let app = TestApp::new().await;
+  let group = app.conn.group().create_group("Admin".into()).await.unwrap();
+  app
+    .conn
+    .setup()
+    .set_admin_group_created(group)
+    .await
+    .unwrap();
+
+  // a password that is not encrypted with the server key fails after the claim
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/setup",
+      None,
+      Some(
+        json!({"admin_username":"admin","admin_password":"not-encrypted","admin_email":"a@x.com"}),
+      ),
+    )
+    .await;
+  assert!(status.is_client_error() || status.is_server_error());
+  assert!(!app.conn.setup().is_setup().await.unwrap());
+
+  let pw = app.encrypt("admin-password");
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/setup",
+      None,
+      Some(json!({"admin_username":"admin","admin_password":pw,"admin_email":"a@x.com"})),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+}
+
 // ---------------------------------------------------------------------------
 // auth: password (login + key), logout, test_token, config
 // ---------------------------------------------------------------------------
@@ -410,8 +510,8 @@ async fn auth_login_success_and_failures() {
     .await;
   assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-  // Unknown user → the lookup fails and surfaces as a 400.
-  let (status, _) = app
+  // Unknown user → the same answer as a wrong password, so accounts can not be probed.
+  let (status, body) = app
     .send(
       Method::POST,
       "/auth/password",
@@ -419,7 +519,16 @@ async fn auth_login_success_and_failures() {
       Some(json!({"email":"ghost@example.com","password":enc})),
     )
     .await;
-  assert_eq!(status, StatusCode::BAD_REQUEST);
+  assert_eq!(status, StatusCode::UNAUTHORIZED);
+  let (_, wrong_body) = app
+    .send(
+      Method::POST,
+      "/auth/password",
+      None,
+      Some(json!({"email":"bob@example.com","password":app.encrypt("nope")})),
+    )
+    .await;
+  assert_eq!(body, wrong_body);
 }
 
 #[tokio::test]
@@ -476,12 +585,16 @@ async fn auth_logout_invalidates_token() {
 }
 
 #[tokio::test]
-async fn auth_logout_without_cookie_is_unauthorized() {
+async fn auth_logout_revokes_a_bearer_token() {
   let app = TestApp::new().await;
   let uid = app.local_user("lo2", "pw").await;
   let token = app.token(uid);
   let (status, _) = app
     .send(Method::POST, "/auth/logout", Some(&token), None)
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  let (status, _) = app
+    .send(Method::GET, "/user/info", Some(&token), None)
     .await;
   assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
@@ -573,9 +686,15 @@ async fn account_update_name() {
 async fn account_change_password_paths() {
   let app = TestApp::new().await;
   let uid = app.local_user("pwch", "old-pw").await;
-  let token = app.token(uid);
+  // issued a second earlier, so the change below is clearly after it
+  let token = {
+    let mut claims = std::collections::HashMap::new();
+    claims.insert("iat".to_string(), json!(chrono::Utc::now().timestamp() - 1));
+    app.jwt.create_raw_token_custom(uid, claims).unwrap()
+  };
+  let other_session = token.clone();
   let old = app.encrypt("old-pw");
-  let new = app.encrypt("new-pw");
+  let new = app.encrypt("new-password");
 
   // Wrong old password.
   let (status, _) = app
@@ -588,16 +707,62 @@ async fn account_change_password_paths() {
     .await;
   assert_eq!(status, StatusCode::FORBIDDEN);
 
-  // Correct rotation.
+  // Too short a new password.
   let (status, _) = app
     .send(
       Method::POST,
       "/user/account/password",
       Some(&token),
-      Some(json!({"old_password":old,"new_password":new})),
+      Some(json!({"old_password":old,"new_password":app.encrypt("short")})),
     )
     .await;
+  assert_eq!(status, StatusCode::BAD_REQUEST);
+
+  // Correct rotation hands out a fresh session cookie.
+  let req = Request::builder()
+    .method(Method::POST)
+    .uri("/user/account/password")
+    .header("x-real-ip", "127.0.0.1")
+    .header("authorization", format!("Bearer {token}"))
+    .header(CONTENT_TYPE, "application/json")
+    .body(Body::from(
+      json!({"old_password":old,"new_password":new}).to_string(),
+    ))
+    .unwrap();
+  let resp = app.app.clone().oneshot(req).await.unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  let cookie = resp.headers()["set-cookie"].to_str().unwrap().to_string();
+  let fresh = cookie
+    .strip_prefix(&format!("{JWT_COOKIE_NAME}="))
+    .and_then(|c| c.split(';').next())
+    .unwrap()
+    .to_string();
+
+  // Sessions from before the change are revoked, the fresh one works.
+  let (status, _) = app
+    .send(Method::GET, "/user/info", Some(&other_session), None)
+    .await;
+  assert_eq!(status, StatusCode::UNAUTHORIZED);
+  let (status, _) = app
+    .send(Method::GET, "/user/info", Some(&fresh), None)
+    .await;
   assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn deleted_users_tokens_are_rejected() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("gone", "pw").await;
+  let token = app.token(uid);
+  let (status, _) = app
+    .send(Method::GET, "/user/info", Some(&token), None)
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  app.conn.user().delete_user(uid).await.unwrap();
+  let (status, _) = app
+    .send(Method::GET, "/user/info", Some(&token), None)
+    .await;
+  assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
 // ---------------------------------------------------------------------------
@@ -641,7 +806,7 @@ async fn management_crud_flow() {
   assert_eq!(status, StatusCode::OK);
 
   // Create a user (mailer inactive ⇒ password required, encrypted).
-  let pw = app.encrypt("created-pw");
+  let pw = app.encrypt("created-password");
   let (status, body) = app
     .send(
       Method::POST,
@@ -723,7 +888,7 @@ async fn management_crud_flow() {
       Method::PUT,
       "/user/management/password",
       Some(&token),
-      Some(json!({"uuid":new_id,"new_password":app.encrypt("reset-pw")})),
+      Some(json!({"uuid":new_id,"new_password":app.encrypt("reset-password")})),
     )
     .await;
   assert_eq!(status, StatusCode::OK);
@@ -781,7 +946,7 @@ async fn management_convert_oidc_user() {
       Method::PUT,
       "/user/management/convert-oidc",
       Some(&token),
-      Some(json!({"uuid":oidc_uid.to_string(),"new_password":app.encrypt("pw")})),
+      Some(json!({"uuid":oidc_uid.to_string(),"new_password":app.encrypt("converted-password")})),
     )
     .await;
   assert_eq!(status, StatusCode::OK);
@@ -800,7 +965,7 @@ async fn management_convert_oidc_user() {
       Method::PUT,
       "/user/management/convert-oidc",
       Some(&token),
-      Some(json!({"uuid":oidc_uid.to_string(),"new_password":app.encrypt("pw")})),
+      Some(json!({"uuid":oidc_uid.to_string(),"new_password":app.encrypt("converted-password")})),
     )
     .await;
   assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -809,6 +974,33 @@ async fn management_convert_oidc_user() {
 // A genuinely valid 1x1 PNG, base64-encoded.
 #[cfg(feature = "avatar")]
 const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4AQEFAPr/AAoUHv8BpAE8tOS4KAAAAABJRU5ErkJggg==";
+
+#[cfg(feature = "avatar")]
+#[tokio::test]
+async fn avatar_is_served_as_webp_with_nosniff() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("avsrv", "pw").await;
+  let token = app.token(uid);
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/user/account/avatar",
+      Some(&token),
+      Some(json!({"avatar": PNG_1X1})),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+
+  let req = Request::builder()
+    .uri(format!("/user/info/avatar/{uid}"))
+    .header("authorization", format!("Bearer {token}"))
+    .body(Body::empty())
+    .unwrap();
+  let resp = app.app.clone().oneshot(req).await.unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.headers()["content-type"], "image/webp");
+  assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+}
 
 #[cfg(feature = "avatar")]
 #[tokio::test]
@@ -924,6 +1116,86 @@ async fn account_email_change_confirm_without_request_is_not_found() {
     )
     .await;
   assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn account_email_change_confirm_gives_one_answer_and_caps_attempts() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("ec2", "pw").await;
+  let token = app.token(uid);
+  app
+    .email_changes
+    .insert_for_test(uid, "new@example.com", "111111", "222222");
+
+  let confirm = |old: &str, new: &str| json!({"old_code": old, "new_code": new});
+  // a wrong old code and a wrong new code look the same
+  let (wrong_old, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(confirm("000000", "222222")),
+    )
+    .await;
+  let (wrong_new, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(confirm("111111", "000000")),
+    )
+    .await;
+  assert_eq!(wrong_old, StatusCode::UNAUTHORIZED);
+  assert_eq!(wrong_new, StatusCode::UNAUTHORIZED);
+
+  for _ in 2..5 {
+    let (status, _) = app
+      .send(
+        Method::POST,
+        "/user/account/email_change_confirm",
+        Some(&token),
+        Some(confirm("000000", "000000")),
+      )
+      .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+  }
+  // after 5 failures the request is gone, even the right codes no longer work
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(confirm("111111", "222222")),
+    )
+    .await;
+  assert_eq!(status, StatusCode::NOT_FOUND);
+  assert_ne!(
+    app.conn.user().get_user_by_id(uid).await.unwrap().email,
+    "new@example.com"
+  );
+}
+
+#[tokio::test]
+async fn account_email_change_confirm_with_right_codes() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("ec3", "pw").await;
+  let token = app.token(uid);
+  app
+    .email_changes
+    .insert_for_test(uid, "changed@example.com", "111111", "222222");
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(json!({"old_code": "111111", "new_code": "222222"})),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(
+    app.conn.user().get_user_by_id(uid).await.unwrap().email,
+    "changed@example.com"
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -1168,10 +1440,70 @@ async fn mail_reset_endpoints_are_timing_safe() {
       Method::POST,
       "/mail/reset/confirm",
       None,
-      Some(json!({"token":"nope","new_password":"x"})),
+      Some(json!({"token":"nope","new_password":app.encrypt("long-enough-password")})),
     )
     .await;
   assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn mail_reset_rejects_short_passwords() {
+  let app = TestApp::new().await;
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/mail/reset/confirm",
+      None,
+      Some(json!({"token":"nope","new_password":app.encrypt("short")})),
+    )
+    .await;
+  assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn mail_reset_token_can_not_be_replayed() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("reset", "old-password").await;
+  let email = app.conn.user().get_user_by_id(uid).await.unwrap().email;
+  let token = app.resets.generate_token(email).await;
+  let original = app.conn.user().get_user_by_id(uid).await.unwrap().password;
+
+  let confirm = |pw: &str| json!({"token": token, "new_password": app.encrypt(pw)});
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/mail/reset/confirm",
+      None,
+      Some(confirm("first-password")),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  // the reset runs in the background
+  let mut first = original.clone();
+  for _ in 0..100 {
+    first = app.conn.user().get_user_by_id(uid).await.unwrap().password;
+    if first != original {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  assert_ne!(first, original, "the first reset must change the password");
+
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/mail/reset/confirm",
+      None,
+      Some(confirm("second-password")),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+  assert_eq!(
+    app.conn.user().get_user_by_id(uid).await.unwrap().password,
+    first,
+    "a used reset token must not change the password again"
+  );
 }
 
 #[tokio::test]
@@ -1199,12 +1531,13 @@ async fn websocket_requires_auth() {
   assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-#[tokio::test]
-async fn websocket_delivers_targeted_update() {
-  use futures_util::StreamExt;
-
-  // A dedicated app served over a real TCP socket so a websocket client can
-  // upgrade and receive pushed updates.
+/// The update socket served over real TCP, with a user and its token.
+async fn websocket_server() -> (
+  std::net::SocketAddr,
+  Uuid,
+  String,
+  crate::backend::endpoints::websocket::state::Updater<TestMsg>,
+) {
   let conn = connect_db(&DBConfig::default(), "sqlite::memory:").await;
   Migrator::up(&*conn, None).await.unwrap();
   let jwt = JwtState::init(&AuthConfig::default(), &conn).await;
@@ -1237,10 +1570,32 @@ async fn websocket_delivers_targeted_update() {
   tokio::spawn(async move {
     axum::serve(listener, app).await.unwrap();
   });
+  (addr, uid, token, updater)
+}
 
-  // The JWT is supplied via the query string, which the extractor accepts.
-  let url = format!("ws://{addr}/updater?token={token}");
-  let (mut ws, _resp) = tokio_tungstenite::connect_async(url).await.unwrap();
+fn websocket_request(
+  addr: std::net::SocketAddr,
+  token: &str,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+  use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+  let mut req = format!("ws://{addr}/updater")
+    .into_client_request()
+    .unwrap();
+  req
+    .headers_mut()
+    .insert("authorization", format!("Bearer {token}").parse().unwrap());
+  req
+}
+
+#[tokio::test]
+async fn websocket_delivers_targeted_update() {
+  use futures_util::StreamExt;
+
+  let (addr, uid, token, updater) = websocket_server().await;
+  let (mut ws, _resp) = tokio_tungstenite::connect_async(websocket_request(addr, &token))
+    .await
+    .unwrap();
 
   // A targeted update to this user is delivered as a text frame.
   updater.send_to(uid, TestMsg::User { uuid: uid }).await;
@@ -1254,6 +1609,26 @@ async fn websocket_delivers_targeted_update() {
   let text = msg.into_text().unwrap();
   // The frame carries the serialized update message for this user.
   assert!(text.contains(&uid.to_string()));
+}
+
+#[tokio::test]
+async fn websocket_rejects_more_than_ten_sockets_per_user() {
+  use crate::backend::endpoints::websocket::state::MAX_SESSIONS_PER_USER;
+  use tokio_tungstenite::tungstenite::Error;
+
+  let (addr, _uid, token, _updater) = websocket_server().await;
+  let mut open = Vec::new();
+  for _ in 0..MAX_SESSIONS_PER_USER {
+    open.push(
+      tokio_tungstenite::connect_async(websocket_request(addr, &token))
+        .await
+        .unwrap(),
+    );
+  }
+  match tokio_tungstenite::connect_async(websocket_request(addr, &token)).await {
+    Err(Error::Http(resp)) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+    other => panic!("expected 429, got {other:?}"),
+  }
 }
 
 // ---------------------------------------------------------------------------

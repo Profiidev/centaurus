@@ -14,6 +14,9 @@ use tokio::{
 use tracing::debug;
 use uuid::Uuid;
 
+/// Open update sockets one user may have, e.g. browser tabs.
+pub const MAX_SESSIONS_PER_USER: usize = 10;
+
 pub trait UpdateMessage: Serialize + DeserializeOwned + Clone + Debug + Send + 'static {
   fn settings() -> Self;
   fn group(uuid: Uuid) -> Self;
@@ -76,23 +79,28 @@ impl<T: UpdateMessage> UpdateState<T> {
       let sessions = sessions.clone();
       async move {
         while let Some(message) = receiver.recv().await {
-          if let Some(target) = message.target {
-            debug!(
-              "Sending update message to {}: {:?}",
-              target, message.message
-            );
-            if let Some(pair) = sessions.get(&target) {
-              for pair in pair.value().iter() {
-                pair.value().send(message.message.clone()).await.ok();
-              }
+          let senders: Vec<Sender<T>> = match message.target {
+            Some(target) => {
+              debug!(
+                "Sending update message to {}: {:?}",
+                target, message.message
+              );
+              sessions
+                .get(&target)
+                .map(|user| user.iter().map(|s| s.value().clone()).collect())
+                .unwrap_or_default()
             }
-          } else {
-            debug!("Broadcasting update message: {:?}", message.message);
-            for pair in sessions.iter() {
-              for pair in pair.value().iter() {
-                pair.value().send(message.message.clone()).await.ok();
-              }
+            None => {
+              debug!("Broadcasting update message: {:?}", message.message);
+              sessions
+                .iter()
+                .flat_map(|user| user.iter().map(|s| s.value().clone()).collect::<Vec<_>>())
+                .collect()
             }
+          };
+          // never wait on a client: a slow one just misses messages instead of blocking everyone
+          for sender in senders {
+            sender.try_send(message.message.clone()).ok();
           }
         }
       }
@@ -106,19 +114,25 @@ impl<T: UpdateMessage> UpdateState<T> {
     (state, updater)
   }
 
-  pub async fn create_session(&self, user: Uuid) -> (Uuid, Receiver<T>) {
-    let (send, recv) = mpsc::channel(100);
+  /// A new session of the user, `None` if the user already has `MAX_SESSIONS_PER_USER`.
+  pub async fn create_session(&self, user: Uuid) -> Option<(Uuid, Receiver<T>)> {
+    // the entry guard locks the user, so concurrent sessions can not exceed the limit
     let user_sessions = self.sessions.entry(user).or_default();
+    if user_sessions.len() >= MAX_SESSIONS_PER_USER {
+      return None;
+    }
+    let (send, recv) = mpsc::channel(100);
     let uuid = Uuid::new_v4();
     user_sessions.insert(uuid, send);
 
-    (uuid, recv)
+    Some((uuid, recv))
   }
 
   pub async fn remove_session(&self, user: &Uuid, uuid: &Uuid) {
-    if let Some(pair) = self.sessions.get(user) {
-      pair.value().remove(uuid);
-    }
+    self.sessions.remove_if(user, |_, sessions| {
+      sessions.remove(uuid);
+      sessions.is_empty()
+    });
   }
 }
 
@@ -175,8 +189,8 @@ mod tests {
     let user = Uuid::now_v7();
     let other = Uuid::now_v7();
 
-    let (_id, mut rx) = state.create_session(user).await;
-    let (_id2, mut rx_other) = state.create_session(other).await;
+    let (_id, mut rx) = state.create_session(user).await.unwrap();
+    let (_id2, mut rx_other) = state.create_session(other).await.unwrap();
 
     updater.send_to(user, Msg::Ping(42)).await;
 
@@ -190,8 +204,8 @@ mod tests {
   async fn test_broadcast_reaches_all_sessions() {
     let (state, updater) = UpdateState::<Msg>::init().await;
     let user = Uuid::now_v7();
-    let (_a, mut rx_a) = state.create_session(user).await;
-    let (_b, mut rx_b) = state.create_session(user).await;
+    let (_a, mut rx_a) = state.create_session(user).await.unwrap();
+    let (_b, mut rx_b) = state.create_session(user).await.unwrap();
 
     updater.broadcast(Msg::Ping(7)).await;
 
@@ -203,7 +217,7 @@ mod tests {
   async fn test_remove_session_stops_delivery() {
     let (state, updater) = UpdateState::<Msg>::init().await;
     let user = Uuid::now_v7();
-    let (id, mut rx) = state.create_session(user).await;
+    let (id, mut rx) = state.create_session(user).await.unwrap();
 
     state.remove_session(&user, &id).await;
     updater.send_to(user, Msg::Ping(1)).await;
@@ -211,5 +225,64 @@ mod tests {
     // After removal the (now-orphaned) receiver gets nothing.
     tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     assert!(rx.try_recv().is_err());
+  }
+
+  #[tokio::test]
+  async fn test_session_limit_per_user() {
+    let (state, _updater) = UpdateState::<Msg>::init().await;
+    let user = Uuid::now_v7();
+    let mut sessions: Vec<_> = Vec::new();
+    for _ in 0..MAX_SESSIONS_PER_USER {
+      sessions.push(state.create_session(user).await.unwrap());
+    }
+    assert!(state.create_session(user).await.is_none());
+    // other users are not affected
+    assert!(state.create_session(Uuid::now_v7()).await.is_some());
+
+    let (id, _) = sessions.pop().unwrap();
+    state.remove_session(&user, &id).await;
+    assert!(state.create_session(user).await.is_some());
+  }
+
+  #[tokio::test]
+  async fn test_remove_last_session_prunes_user() {
+    let (state, _updater) = UpdateState::<Msg>::init().await;
+    let user = Uuid::now_v7();
+    let (id, _rx) = state.create_session(user).await.unwrap();
+    state.remove_session(&user, &id).await;
+    assert!(!state.sessions.contains_key(&user));
+  }
+
+  #[tokio::test]
+  async fn test_slow_client_does_not_block_others() {
+    let (state, updater) = UpdateState::<Msg>::init().await;
+    let slow = Uuid::now_v7();
+    let fast = Uuid::now_v7();
+    // the slow client never reads
+    let (_s, _slow_rx) = state.create_session(slow).await.unwrap();
+    let (_f, mut fast_rx) = state.create_session(fast).await.unwrap();
+
+    let send_all = async {
+      for i in 0..250u16 {
+        updater.broadcast(Msg::Ping((i % 200) as u8)).await;
+        updater.send_to(fast, Msg::Ping(255)).await;
+        // keep the fast client drained
+        while fast_rx.try_recv().is_ok() {}
+      }
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(5), send_all)
+      .await
+      .expect("broadcasting must not block on a full client");
+
+    updater.send_to(fast, Msg::Ping(99)).await;
+    let got = tokio::time::timeout(std::time::Duration::from_secs(1), async {
+      loop {
+        if fast_rx.recv().await == Some(Msg::Ping(99)) {
+          break;
+        }
+      }
+    })
+    .await;
+    assert!(got.is_ok(), "the fast client still gets messages");
   }
 }

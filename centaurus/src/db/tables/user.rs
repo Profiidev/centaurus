@@ -10,6 +10,18 @@ use crate::{
   error::Result,
 };
 
+/// Avatars are stored as 128x128 WebP, whatever format they came in.
+#[cfg(feature = "avatar")]
+pub fn avatar_webp(bytes: &[u8]) -> Result<Vec<u8>> {
+  use image::{ImageFormat, imageops::FilterType};
+
+  let img = image::load_from_memory(bytes)?;
+  let img = img.resize_exact(128, 128, FilterType::Lanczos3);
+  let mut buf = std::io::Cursor::new(Vec::new());
+  img.write_to(&mut buf, ImageFormat::WebP)?;
+  Ok(buf.into_inner())
+}
+
 pub struct UserTable<'db> {
   db: &'db DatabaseConnection,
 }
@@ -72,18 +84,7 @@ impl<'db> UserTable<'db> {
       Ok(response) => {
         if response.status().is_success() {
           match response.bytes().await {
-            Ok(bytes) => {
-              use std::io::Cursor;
-
-              use image::{ImageFormat, imageops::FilterType};
-
-              let img = image::load_from_memory(&bytes)?;
-              let img = img.resize_exact(128, 128, FilterType::Lanczos3);
-
-              let mut buf = Cursor::new(Vec::new());
-              img.write_to(&mut buf, ImageFormat::WebP)?;
-              Some(buf.into_inner())
-            }
+            Ok(bytes) => Some(avatar_webp(&bytes)?),
             Err(_) => None,
           }
         } else {
@@ -101,6 +102,7 @@ impl<'db> UserTable<'db> {
       salt,
       oidc_user,
       oidc_subject,
+      password_changed_at: None,
     }
     .into_active_model();
 
@@ -146,7 +148,14 @@ impl<'db> UserTable<'db> {
     Ok(user.update(self.db).await?)
   }
 
-  pub async fn resolve_oidc_user(&self, subject: &str, email: &str) -> Result<Option<user::Model>> {
+  /// The user of an OIDC login. An account without subject is linked by email only if the
+  /// provider verified that email, so nobody can take over an account by claiming its email.
+  pub async fn resolve_oidc_user(
+    &self,
+    subject: &str,
+    email: &str,
+    email_verified: bool,
+  ) -> Result<Option<user::Model>> {
     if let Some(user) = self.try_get_user_by_oidc_subject(subject).await? {
       return Ok(Some(user));
     }
@@ -156,6 +165,7 @@ impl<'db> UserTable<'db> {
     };
 
     match &user.oidc_subject {
+      None if !email_verified => Ok(None),
       None => Ok(Some(
         self.set_oidc_subject(user.id, subject.to_string()).await?,
       )),
@@ -186,6 +196,7 @@ impl<'db> UserTable<'db> {
     let mut user: user::ActiveModel = self.get_user_by_id(id).await?.into();
 
     user.password = Set(new_password);
+    user.password_changed_at = Set(Some(chrono::Utc::now().fixed_offset()));
 
     user.update(self.db).await?;
 
@@ -642,7 +653,7 @@ mod tests {
       .unwrap();
 
     let user = table
-      .resolve_oidc_user("subject-1", "other@example.com")
+      .resolve_oidc_user("subject-1", "other@example.com", true)
       .await
       .unwrap()
       .unwrap();
@@ -666,7 +677,7 @@ mod tests {
       .unwrap();
 
     let user = table
-      .resolve_oidc_user("subject-1", "backfill@example.com")
+      .resolve_oidc_user("subject-1", "backfill@example.com", true)
       .await
       .unwrap()
       .unwrap();
@@ -692,7 +703,7 @@ mod tests {
 
     assert!(
       table
-        .resolve_oidc_user("new-subject", "conflict@example.com")
+        .resolve_oidc_user("new-subject", "conflict@example.com", true)
         .await
         .unwrap()
         .is_none()
@@ -717,7 +728,7 @@ mod tests {
 
     assert!(
       table
-        .resolve_oidc_user("unknown-subject", "unknown@example.com")
+        .resolve_oidc_user("unknown-subject", "unknown@example.com", true)
         .await
         .unwrap()
         .is_none()
@@ -754,7 +765,7 @@ mod tests {
     // subject matches one user while the email belongs to a different user:
     // the subject match must win and the email user must stay untouched.
     let user = table
-      .resolve_oidc_user("subject-1", "email@example.com")
+      .resolve_oidc_user("subject-1", "email@example.com", true)
       .await
       .unwrap()
       .unwrap();
@@ -1156,5 +1167,46 @@ mod tests {
 
     table.reset_avatar(id).await.unwrap();
     assert_eq!(table.get_user_avatar(id).await.unwrap(), None);
+  }
+
+  #[tokio::test]
+  async fn test_resolve_oidc_user_unverified_email_does_not_link() {
+    let conn = setup().await;
+    let table = UserTable::new(&conn);
+    let id = table
+      .create_user(
+        "local".into(),
+        "local@example.com".into(),
+        "pw".into(),
+        "salt".into(),
+        false,
+        None,
+      )
+      .await
+      .unwrap();
+
+    assert!(
+      table
+        .resolve_oidc_user("attacker", "local@example.com", false)
+        .await
+        .unwrap()
+        .is_none()
+    );
+    assert_eq!(table.get_user_by_id(id).await.unwrap().oidc_subject, None);
+  }
+
+  #[cfg(feature = "avatar")]
+  #[test]
+  fn test_avatar_webp_reencodes_and_rejects_non_images() {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+      .write_to(&mut png, image::ImageFormat::Png)
+      .unwrap();
+    let webp = avatar_webp(png.get_ref()).unwrap();
+    assert_eq!(
+      image::guess_format(&webp).unwrap(),
+      image::ImageFormat::WebP
+    );
+    assert!(avatar_webp(b"<svg onload=alert(1)>").is_err());
   }
 }

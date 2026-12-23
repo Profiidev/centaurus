@@ -9,7 +9,7 @@ use crate::{
   backend::{
     auth::{
       jwt::jwt_from_request,
-      jwt_state::{JWT_COOKIE_NAME, JwtClaims, JwtState},
+      jwt_state::{IAT_CLAIM, JWT_COOKIE_NAME, JwtClaims, JwtState},
       permission::{NoPerm, Permission},
     },
     request::extract::StateExtractExt,
@@ -47,11 +47,14 @@ impl<S: Sync, P: Permission> FromRequestParts<S> for JwtAuth<P> {
     let state = parts.extract_state::<JwtState>().await;
 
     let Ok(claims) = state.validate_token(&token) else {
-      tracing::error!("invalid token claims for token: {}", token);
+      tracing::debug!("rejected a token with invalid claims");
       bail!(UNAUTHORIZED, "invalid token");
     };
 
     state.auth.check(&db, parts, &token, &claims).await?;
+    if token_revoked(&db, &claims).await? {
+      bail!(UNAUTHORIZED, "token is revoked");
+    }
     P::check(&db, claims.sub, parts).await?;
 
     Ok(JwtAuth {
@@ -74,6 +77,28 @@ impl<S: Sync, P: Permission> OptionalFromRequestParts<S> for JwtAuth<P> {
       Err(_) => Ok(None),
     }
   }
+}
+
+/// A token is revoked once its user is gone or changed the password after it was issued.
+async fn token_revoked(db: &Connection, claims: &JwtClaims) -> Result<bool, ErrorReport> {
+  use sea_orm::EntityTrait;
+
+  let Some(user) = crate::db::entities::user::Entity::find_by_id(claims.sub)
+    .one(&db.0)
+    .await?
+  else {
+    return Ok(true);
+  };
+  let issued_at = claims
+    .additional_claims
+    .get(IAT_CLAIM)
+    .and_then(serde_json::Value::as_i64)
+    .unwrap_or(0);
+  Ok(
+    user
+      .password_changed_at
+      .is_some_and(|changed| issued_at < changed.timestamp()),
+  )
 }
 
 pub struct StatelessAuth;
