@@ -1,4 +1,4 @@
-use axum::{RequestPartsExt, extract::Query};
+use axum::RequestPartsExt;
 use axum_extra::{
   TypedHeader,
   extract::CookieJar,
@@ -8,14 +8,8 @@ use axum_extra::{
   },
 };
 use http::request::Parts;
-use serde::Deserialize;
 
 use crate::{bail, error::Result};
-
-#[derive(Deserialize)]
-struct Token {
-  token: String,
-}
 
 pub async fn jwt_from_request(req: &mut Parts, token_name: &str) -> Result<String> {
   let bearer = req
@@ -33,20 +27,18 @@ pub async fn jwt_from_request(req: &mut Parts, token_name: &str) -> Result<Strin
       .and_then(|jar| jar.get(token_name).map(|cookie| cookie.value().to_string()))
     {
       Some(token) => token,
-      None => match req.extract::<Query<Token>>().await {
-        Ok(Query(token)) => token.token,
-        Err(_) => {
-          let Some(TypedHeader(Authorization(basic))) = req
-            .extract::<TypedHeader<Authorization<Basic>>>()
-            .await
-            .ok()
-          else {
-            bail!("JWT token not found in Authorization header, cookies, or query parameters");
-          };
+      // never from the query string: URLs end up in logs, proxies and browser history
+      None => {
+        let Some(TypedHeader(Authorization(basic))) = req
+          .extract::<TypedHeader<Authorization<Basic>>>()
+          .await
+          .ok()
+        else {
+          bail!("JWT token not found in Authorization header or cookies");
+        };
 
-          basic.password().to_string()
-        }
-      },
+        basic.password().to_string()
+      }
     },
   };
 
@@ -86,10 +78,9 @@ mod tests {
   }
 
   #[tokio::test]
-  async fn test_token_from_query() {
+  async fn test_token_from_query_is_ignored() {
     let mut parts = parts_from(http::Request::builder().uri("/path?token=query_token"));
-    let token = jwt_from_request(&mut parts, "centaurus_jwt").await.unwrap();
-    assert_eq!(token, "query_token");
+    assert!(jwt_from_request(&mut parts, "centaurus_jwt").await.is_err());
   }
 
   #[tokio::test]

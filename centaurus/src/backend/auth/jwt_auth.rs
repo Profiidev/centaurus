@@ -47,7 +47,7 @@ impl<S: Sync, P: Permission> FromRequestParts<S> for JwtAuth<P> {
     let state = parts.extract_state::<JwtState>().await;
 
     let Ok(claims) = state.validate_token(&token) else {
-      tracing::error!("invalid token claims for token: {}", token);
+      tracing::debug!("rejected a token with invalid claims");
       bail!(UNAUTHORIZED, "invalid token");
     };
 
