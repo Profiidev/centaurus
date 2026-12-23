@@ -174,7 +174,7 @@ async fn oidc_subject_unique_and_nullable() {
   // Links an existing user without subject by email
   let linked = conn
     .user()
-    .resolve_oidc_user("sub-2", "b@example.com")
+    .resolve_oidc_user("sub-2", "b@example.com", true)
     .await
     .unwrap()
     .unwrap();

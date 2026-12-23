@@ -906,6 +906,33 @@ const PNG_1X1: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4A
 
 #[cfg(feature = "avatar")]
 #[tokio::test]
+async fn avatar_is_served_as_webp_with_nosniff() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("avsrv", "pw").await;
+  let token = app.token(uid);
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/user/account/avatar",
+      Some(&token),
+      Some(json!({"avatar": PNG_1X1})),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+
+  let req = Request::builder()
+    .uri(format!("/user/info/avatar/{uid}"))
+    .header("authorization", format!("Bearer {token}"))
+    .body(Body::empty())
+    .unwrap();
+  let resp = app.app.clone().oneshot(req).await.unwrap();
+  assert_eq!(resp.status(), StatusCode::OK);
+  assert_eq!(resp.headers()["content-type"], "image/webp");
+  assert_eq!(resp.headers()["x-content-type-options"], "nosniff");
+}
+
+#[cfg(feature = "avatar")]
+#[tokio::test]
 async fn account_avatar_update_and_invalid() {
   let app = TestApp::new().await;
   let uid = app.local_user("avup", "pw").await;
