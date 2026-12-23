@@ -15,6 +15,9 @@ pub struct ResetPasswordState {
   tokens: Arc<DashMap<String, (String, Instant)>>,
 }
 
+/// How long a reset link stays valid.
+const TOKEN_LIFETIME: Duration = Duration::from_secs(3600);
+
 impl ResetPasswordState {
   pub async fn generate_token(&self, email: String) -> String {
     let token = Uuid::new_v4().to_string();
@@ -22,12 +25,13 @@ impl ResetPasswordState {
     token
   }
 
-  pub async fn validate_token(&self, token: &str) -> Option<String> {
-    self.tokens.get(token).map(|entry| entry.value().clone().0)
-  }
-
-  pub async fn invalidate_token(&self, email: &str) {
-    self.tokens.remove(email);
+  /// The email of a valid token. The token is removed, so it can only be used once.
+  pub async fn take_token(&self, token: &str) -> Option<String> {
+    self
+      .tokens
+      .remove(token)
+      .filter(|(_, (_, created))| created.elapsed() < TOKEN_LIFETIME)
+      .map(|(_, (email, _))| email)
   }
 }
 
@@ -41,9 +45,7 @@ impl Default for ResetPasswordState {
         loop {
           sleep(Duration::from_secs(600));
           let now = Instant::now();
-          map.retain(|_, &mut (_, timestamp)| {
-            now.duration_since(timestamp) < Duration::from_secs(3600)
-          });
+          map.retain(|_, &mut (_, timestamp)| now.duration_since(timestamp) < TOKEN_LIFETIME);
         }
       }
     });
@@ -57,24 +59,32 @@ mod tests {
   use super::*;
 
   #[tokio::test]
-  async fn test_token_lifecycle() {
+  async fn test_token_is_single_use() {
     let state = ResetPasswordState {
       tokens: Arc::new(DashMap::new()),
     };
 
     let token = state.generate_token("user@example.com".into()).await;
-    // A freshly generated token resolves back to its email.
     assert_eq!(
-      state.validate_token(&token).await,
+      state.take_token(&token).await,
       Some("user@example.com".to_string())
     );
-    // Unknown tokens resolve to None.
-    assert_eq!(state.validate_token("missing").await, None);
+    // a used token can not be replayed
+    assert_eq!(state.take_token(&token).await, None);
+    assert_eq!(state.take_token("missing").await, None);
+  }
 
-    // Invalidation is keyed by the stored email.
-    state.invalidate_token("user@example.com").await;
-    // (The token map is keyed by token, so invalidating by email only removes a
-    // matching entry; the original token remains until expiry.)
-    assert!(state.validate_token(&token).await.is_some());
+  #[tokio::test]
+  async fn test_expired_token_is_rejected() {
+    let state = ResetPasswordState {
+      tokens: Arc::new(DashMap::new()),
+    };
+    let Some(old) = Instant::now().checked_sub(TOKEN_LIFETIME + Duration::from_secs(1)) else {
+      return;
+    };
+    state
+      .tokens
+      .insert("old".into(), ("user@example.com".into(), old));
+    assert_eq!(state.take_token("old").await, None);
   }
 }

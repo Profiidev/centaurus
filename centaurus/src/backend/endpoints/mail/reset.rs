@@ -97,7 +97,7 @@ async fn reset_password(
 ) -> Result<(), ()> {
   // Do reset async to avoid exposing timing information
   spawn(async move {
-    let Some(email) = state.validate_token(&token).await else {
+    let Some(email) = state.take_token(&token).await else {
       warn!("Invalid or expired password reset token used");
       return;
     };
@@ -119,8 +119,6 @@ async fn reset_password(
     {
       warn!("Failed to update password for {}: {:?}", email, e);
     }
-
-    state.invalidate_token(&email).await;
   });
 
   Ok(())

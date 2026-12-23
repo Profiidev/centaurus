@@ -980,6 +980,7 @@ dependencies = [
  "serde-xml-rs",
  "serde_json",
  "sha2",
+ "subtle",
  "tempfile",
  "testcontainers",
  "thiserror 2.0.21",

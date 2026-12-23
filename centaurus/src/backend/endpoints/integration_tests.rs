@@ -60,6 +60,8 @@ struct TestApp {
   jwt: JwtState,
   pw: PasswordState,
   pw_pub: PublicKey,
+  email_changes: EmailChangeState,
+  resets: ResetPasswordState,
 }
 
 impl TestApp {
@@ -78,6 +80,8 @@ impl TestApp {
     let (update_state, updater) = UpdateState::<TestMsg>::init().await;
     let oidc = OidcState::new(&conn, None).await;
     let mailer = Mailer::new(MailSettings::default()).await;
+    let email_changes = EmailChangeState::init();
+    let resets = ResetPasswordState::default();
 
     let mut rl = RateLimiter::default();
     let api: ApiRouter = ApiRouter::new()
@@ -96,8 +100,8 @@ impl TestApp {
       .layer(Extension(oidc))
       .layer(Extension(update_state))
       .layer(Extension(updater))
-      .layer(Extension(EmailChangeState::init()))
-      .layer(Extension(ResetPasswordState::default()))
+      .layer(Extension(email_changes.clone()))
+      .layer(Extension(resets.clone()))
       .layer(Extension(mailer))
       .layer(Extension(SiteConfig::default()))
       .layer(Extension(UserSettings::default()))
@@ -122,6 +126,8 @@ impl TestApp {
       jwt,
       pw,
       pw_pub,
+      email_changes,
+      resets,
     }
   }
 
@@ -1047,6 +1053,86 @@ async fn account_email_change_confirm_without_request_is_not_found() {
   assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+#[tokio::test]
+async fn account_email_change_confirm_gives_one_answer_and_caps_attempts() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("ec2", "pw").await;
+  let token = app.token(uid);
+  app
+    .email_changes
+    .insert_for_test(uid, "new@example.com", "111111", "222222");
+
+  let confirm = |old: &str, new: &str| json!({"old_code": old, "new_code": new});
+  // a wrong old code and a wrong new code look the same
+  let (wrong_old, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(confirm("000000", "222222")),
+    )
+    .await;
+  let (wrong_new, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(confirm("111111", "000000")),
+    )
+    .await;
+  assert_eq!(wrong_old, StatusCode::UNAUTHORIZED);
+  assert_eq!(wrong_new, StatusCode::UNAUTHORIZED);
+
+  for _ in 2..5 {
+    let (status, _) = app
+      .send(
+        Method::POST,
+        "/user/account/email_change_confirm",
+        Some(&token),
+        Some(confirm("000000", "000000")),
+      )
+      .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+  }
+  // after 5 failures the request is gone, even the right codes no longer work
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(confirm("111111", "222222")),
+    )
+    .await;
+  assert_eq!(status, StatusCode::NOT_FOUND);
+  assert_ne!(
+    app.conn.user().get_user_by_id(uid).await.unwrap().email,
+    "new@example.com"
+  );
+}
+
+#[tokio::test]
+async fn account_email_change_confirm_with_right_codes() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("ec3", "pw").await;
+  let token = app.token(uid);
+  app
+    .email_changes
+    .insert_for_test(uid, "changed@example.com", "111111", "222222");
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/user/account/email_change_confirm",
+      Some(&token),
+      Some(json!({"old_code": "111111", "new_code": "222222"})),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(
+    app.conn.user().get_user_by_id(uid).await.unwrap().email,
+    "changed@example.com"
+  );
+}
+
 // ---------------------------------------------------------------------------
 // permission invariants
 // ---------------------------------------------------------------------------
@@ -1293,6 +1379,52 @@ async fn mail_reset_endpoints_are_timing_safe() {
     )
     .await;
   assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn mail_reset_token_can_not_be_replayed() {
+  let app = TestApp::new().await;
+  let uid = app.local_user("reset", "old-password").await;
+  let email = app.conn.user().get_user_by_id(uid).await.unwrap().email;
+  let token = app.resets.generate_token(email).await;
+  let original = app.conn.user().get_user_by_id(uid).await.unwrap().password;
+
+  let confirm = |pw: &str| json!({"token": token, "new_password": app.encrypt(pw)});
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/mail/reset/confirm",
+      None,
+      Some(confirm("first-password")),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  // the reset runs in the background
+  let mut first = original.clone();
+  for _ in 0..100 {
+    first = app.conn.user().get_user_by_id(uid).await.unwrap().password;
+    if first != original {
+      break;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  assert_ne!(first, original, "the first reset must change the password");
+
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/mail/reset/confirm",
+      None,
+      Some(confirm("second-password")),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+  tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+  assert_eq!(
+    app.conn.user().get_user_by_id(uid).await.unwrap().password,
+    first,
+    "a used reset token must not change the password again"
+  );
 }
 
 #[tokio::test]

@@ -31,9 +31,9 @@ pub fn router<T: UpdateMessage>(rate_limiter: &mut RateLimiter) -> ApiRouter {
   let router = ApiRouter::new()
     .api_route("/password", update_password_route())
     .api_route("/email_change_start", start_email_change_route())
+    .api_route("/email_change_confirm", confirm_email_change_route::<T>())
     .layer(rate_limiter.create_limiter())
-    .api_route("/update", update_account_route::<T>())
-    .api_route("/email_change_confirm", confirm_email_change_route::<T>());
+    .api_route("/update", update_account_route::<T>());
 
   #[cfg(feature = "avatar")]
   {
