@@ -363,6 +363,100 @@ async fn setup_oidc_settings_gate_on_completion() {
   assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
+#[tokio::test]
+async fn setup_oidc_settings_never_return_client_secret() {
+  let app = TestApp::new().await;
+  app
+    .conn
+    .settings()
+    .save_settings(&UserSettings {
+      oidc_client_id: Some("id".into()),
+      oidc_client_secret: Some("top-secret".into()),
+      ..Default::default()
+    })
+    .await
+    .unwrap();
+
+  let (status, body) = app.send(Method::GET, "/setup/oidc", None, None).await;
+  assert_eq!(status, StatusCode::OK);
+  assert_eq!(body["settings"]["oidc_client_id"], json!("id"));
+  assert_eq!(body["settings"]["oidc_client_secret"], Value::Null);
+  assert!(!body.to_string().contains("top-secret"));
+}
+
+#[tokio::test]
+async fn setup_concurrent_completion_creates_one_admin() {
+  let app = TestApp::new().await;
+  let group = app.conn.group().create_group("Admin".into()).await.unwrap();
+  app
+    .conn
+    .setup()
+    .set_admin_group_created(group)
+    .await
+    .unwrap();
+
+  let app = &app;
+  let requests = (0..5).map(|i| {
+    let pw = app.encrypt("admin-password");
+    let body = json!({"admin_username":format!("admin{i}"),"admin_password":pw,"admin_email":format!("a{i}@x.com")});
+    async move { app.send(Method::POST, "/setup", None, Some(body)).await.0 }
+  });
+  let statuses = futures_util::future::join_all(requests).await;
+  assert_eq!(statuses.iter().filter(|s| **s == StatusCode::OK).count(), 1);
+  assert!(
+    statuses
+      .iter()
+      .all(|s| *s == StatusCode::OK || *s == StatusCode::CONFLICT)
+  );
+  assert_eq!(
+    app
+      .conn
+      .group()
+      .get_group_users_ids(group)
+      .await
+      .unwrap()
+      .len(),
+    1
+  );
+}
+
+#[tokio::test]
+async fn setup_failure_releases_the_claim() {
+  let app = TestApp::new().await;
+  let group = app.conn.group().create_group("Admin".into()).await.unwrap();
+  app
+    .conn
+    .setup()
+    .set_admin_group_created(group)
+    .await
+    .unwrap();
+
+  // a password that is not encrypted with the server key fails after the claim
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/setup",
+      None,
+      Some(
+        json!({"admin_username":"admin","admin_password":"not-encrypted","admin_email":"a@x.com"}),
+      ),
+    )
+    .await;
+  assert!(status.is_client_error() || status.is_server_error());
+  assert!(!app.conn.setup().is_setup().await.unwrap());
+
+  let pw = app.encrypt("admin-password");
+  let (status, _) = app
+    .send(
+      Method::POST,
+      "/setup",
+      None,
+      Some(json!({"admin_username":"admin","admin_password":pw,"admin_email":"a@x.com"})),
+    )
+    .await;
+  assert_eq!(status, StatusCode::OK);
+}
+
 // ---------------------------------------------------------------------------
 // auth: password (login + key), logout, test_token, config
 // ---------------------------------------------------------------------------
