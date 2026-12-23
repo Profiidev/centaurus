@@ -3,10 +3,11 @@ use axum::{
     WebSocketUpgrade,
     ws::{Message, WebSocket},
   },
-  response::Response,
+  response::{IntoResponse, Response},
   routing::get,
 };
 use futures_util::StreamExt;
+use http::StatusCode;
 use tokio::sync::mpsc::Receiver;
 use uuid::Uuid;
 
@@ -25,9 +26,21 @@ async fn update<T: UpdateMessage>(
   ws: WebSocketUpgrade,
   state: UpdateState<T>,
 ) -> Response {
-  let (uuid, recv) = state.create_session(auth.user_id).await;
+  let Some((uuid, recv)) = state.create_session(auth.user_id).await else {
+    return (
+      StatusCode::TOO_MANY_REQUESTS,
+      "too many open update sockets",
+    )
+      .into_response();
+  };
 
-  ws.on_upgrade(move |socket| handle_socket(socket, auth.user_id, uuid, recv, state))
+  // a failed handshake must not keep counting against the session limit
+  let cleanup = state.clone();
+  let user = auth.user_id;
+  ws.on_failed_upgrade(move |_| {
+    tokio::spawn(async move { cleanup.remove_session(&user, &uuid).await });
+  })
+  .on_upgrade(move |socket| handle_socket(socket, auth.user_id, uuid, recv, state))
 }
 
 async fn handle_socket<T: UpdateMessage>(

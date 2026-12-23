@@ -1452,12 +1452,13 @@ async fn websocket_requires_auth() {
   assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 
-#[tokio::test]
-async fn websocket_delivers_targeted_update() {
-  use futures_util::StreamExt;
-
-  // A dedicated app served over a real TCP socket so a websocket client can
-  // upgrade and receive pushed updates.
+/// The update socket served over real TCP, with a user and its token.
+async fn websocket_server() -> (
+  std::net::SocketAddr,
+  Uuid,
+  String,
+  crate::backend::endpoints::websocket::state::Updater<TestMsg>,
+) {
   let conn = connect_db(&DBConfig::default(), "sqlite::memory:").await;
   Migrator::up(&*conn, None).await.unwrap();
   let jwt = JwtState::init(&AuthConfig::default(), &conn).await;
@@ -1490,10 +1491,32 @@ async fn websocket_delivers_targeted_update() {
   tokio::spawn(async move {
     axum::serve(listener, app).await.unwrap();
   });
+  (addr, uid, token, updater)
+}
 
-  // The JWT is supplied via the query string, which the extractor accepts.
-  let url = format!("ws://{addr}/updater?token={token}");
-  let (mut ws, _resp) = tokio_tungstenite::connect_async(url).await.unwrap();
+fn websocket_request(
+  addr: std::net::SocketAddr,
+  token: &str,
+) -> tokio_tungstenite::tungstenite::handshake::client::Request {
+  use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+
+  let mut req = format!("ws://{addr}/updater")
+    .into_client_request()
+    .unwrap();
+  req
+    .headers_mut()
+    .insert("authorization", format!("Bearer {token}").parse().unwrap());
+  req
+}
+
+#[tokio::test]
+async fn websocket_delivers_targeted_update() {
+  use futures_util::StreamExt;
+
+  let (addr, uid, token, updater) = websocket_server().await;
+  let (mut ws, _resp) = tokio_tungstenite::connect_async(websocket_request(addr, &token))
+    .await
+    .unwrap();
 
   // A targeted update to this user is delivered as a text frame.
   updater.send_to(uid, TestMsg::User { uuid: uid }).await;
@@ -1507,6 +1530,26 @@ async fn websocket_delivers_targeted_update() {
   let text = msg.into_text().unwrap();
   // The frame carries the serialized update message for this user.
   assert!(text.contains(&uid.to_string()));
+}
+
+#[tokio::test]
+async fn websocket_rejects_more_than_ten_sockets_per_user() {
+  use crate::backend::endpoints::websocket::state::MAX_SESSIONS_PER_USER;
+  use tokio_tungstenite::tungstenite::Error;
+
+  let (addr, _uid, token, _updater) = websocket_server().await;
+  let mut open = Vec::new();
+  for _ in 0..MAX_SESSIONS_PER_USER {
+    open.push(
+      tokio_tungstenite::connect_async(websocket_request(addr, &token))
+        .await
+        .unwrap(),
+    );
+  }
+  match tokio_tungstenite::connect_async(websocket_request(addr, &token)).await {
+    Err(Error::Http(resp)) => assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS),
+    other => panic!("expected 429, got {other:?}"),
+  }
 }
 
 // ---------------------------------------------------------------------------
