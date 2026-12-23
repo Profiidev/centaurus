@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-23
+
+### 🚀 Features
+
+- *(rate-limiter)* Add create_limiter_with for endpoints that need a looser quota
+
+### 🐛 Bug Fixes
+
+- *(setup)* Claim setup atomically and never return the OIDC client secret
+- *(oidc)* Check id_token expiry, link accounts only by verified email and harden avatar sync
+- *(auth)* Make reset tokens single-use and cap email change code attempts
+- *(websocket)* Never block the broadcaster on slow clients and cap sockets per user
+- *(auth)* Stop accepting JWTs in the query string and keep tokens out of logs
+- *(auth)* Trust forwarded IPs only from proxies, revoke sessions on password change
+
+### 🧪 Testing
+
+- *(db)* Assert SQLite enforces foreign keys on every pooled connection
+
+
+
 ## [0.17.13] - 2026-12-21
 
 ### 🐛 Bug Fixes
