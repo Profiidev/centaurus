@@ -81,6 +81,7 @@ pub enum User {
   Salt,
   OidcUser,
   OidcSubject,
+  PasswordChangedAt,
 }
 
 #[cfg(feature = "avatar")]

@@ -102,6 +102,7 @@ impl<'db> UserTable<'db> {
       salt,
       oidc_user,
       oidc_subject,
+      password_changed_at: None,
     }
     .into_active_model();
 
@@ -195,6 +196,7 @@ impl<'db> UserTable<'db> {
     let mut user: user::ActiveModel = self.get_user_by_id(id).await?.into();
 
     user.password = Set(new_password);
+    user.password_changed_at = Set(Some(chrono::Utc::now().fixed_offset()));
 
     user.update(self.db).await?;
 

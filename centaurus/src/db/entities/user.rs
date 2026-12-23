@@ -15,6 +15,7 @@ pub struct Model {
   pub oidc_user: bool,
   #[sea_orm(unique)]
   pub oidc_subject: Option<String>,
+  pub password_changed_at: Option<DateTimeWithTimeZone>,
   #[cfg(feature = "avatar")]
   #[sea_orm(has_one)]
   pub user_avatar: HasOne<super::user_avatar::Entity>,

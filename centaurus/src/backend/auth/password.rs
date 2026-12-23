@@ -2,6 +2,7 @@ use aide::axum::routing::{ApiMethodRouter, get_with, post_with};
 use axum::Json;
 use axum_extra::extract::CookieJar;
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tracing::debug;
 use uuid::Uuid;
 
@@ -14,6 +15,9 @@ use crate::bail;
 use crate::db::init::Connection;
 use crate::db::tables::ConnectionExt;
 use crate::error::Result;
+
+/// Salt to hash against when the email is unknown; any valid base64 works.
+const DUMMY_SALT: &str = "Y2VudGF1cnVzLWR1bW15";
 
 pub fn router(rate_limiter: &mut RateLimiter) -> BackendRouter {
   BackendRouter::new()
@@ -60,12 +64,13 @@ async fn authenticate(
   mut cookies: CookieJar,
   Json(req): Json<LoginReq>,
 ) -> Result<(CookieJar, TokenRes<LoginResponse>)> {
-  let user = db.user().get_user_by_email(&req.email).await?;
-  let hash = state.pw_hash(&user.salt, &req.password)?;
-
-  if hash != user.password {
+  let user = db.user().try_get_user_by_email(&req.email).await?;
+  // unknown emails take the same time and answer as wrong passwords, so accounts can not be probed
+  let salt = user.as_ref().map_or(DUMMY_SALT, |u| u.salt.as_str());
+  let hash = state.pw_hash(salt, &req.password)?;
+  let Some(user) = user.filter(|u| bool::from(hash.as_bytes().ct_eq(u.password.as_bytes()))) else {
     bail!(UNAUTHORIZED, "Invalid email or password");
-  }
+  };
 
   let cookie = jwt.create_token(user.id)?;
   cookies = cookies.add(cookie);

@@ -94,7 +94,11 @@ async fn reset_password(
     token,
     new_password,
   }): Json<ResetPasswordPayload>,
-) -> Result<(), ()> {
+) -> crate::error::Result<()> {
+  // checked before the token, so the answer says nothing about the token or account
+  let new_password = pw.decrypt_password(&new_password)?;
+  pw.check_length(&new_password)?;
+
   // Do reset async to avoid exposing timing information
   spawn(async move {
     let Some(email) = state.take_token(&token).await else {
@@ -107,7 +111,7 @@ async fn reset_password(
       return;
     };
 
-    let Ok(hashed_password) = pw.pw_hash(&user.salt, &new_password) else {
+    let Ok(hashed_password) = pw.pw_hash_raw(&user.salt, &new_password) else {
       warn!("Failed to hash new password for {}", email);
       return;
     };

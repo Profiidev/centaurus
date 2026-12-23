@@ -962,6 +962,7 @@ dependencies = [
  "http",
  "hyper-util",
  "image",
+ "ipnet",
  "jsonwebtoken",
  "k8s-openapi",
  "kube",

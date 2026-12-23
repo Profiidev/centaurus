@@ -94,6 +94,13 @@ pub struct AuthConfig {
   pub auth_pepper: String,
   pub auth_issuer: String,
   pub auth_jwt_expiration: i64,
+  /// Shortest password users may set.
+  #[serde(default = "default_min_password_length")]
+  pub auth_min_password_length: usize,
+}
+
+fn default_min_password_length() -> usize {
+  crate::backend::auth::pw_state::DEFAULT_MIN_PASSWORD_LENGTH
 }
 
 impl Default for AuthConfig {
@@ -102,6 +109,7 @@ impl Default for AuthConfig {
       auth_issuer: "centaurus_auth".to_string(),
       auth_pepper: "__CENTAURUS_PEPPER__".to_string(),
       auth_jwt_expiration: 60 * 60 * 24 * 7, // 7 days
+      auth_min_password_length: default_min_password_length(),
     }
   }
 }

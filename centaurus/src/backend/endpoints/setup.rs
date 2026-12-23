@@ -157,7 +157,7 @@ async fn create_setup_admin(
   admin_group_id: Uuid,
 ) -> Result<Uuid> {
   let salt = BASE64_STANDARD_NO_PAD.encode(generate_salt());
-  let hash = state.pw_hash(&salt, &payload.admin_password)?;
+  let hash = state.new_pw_hash(&salt, &payload.admin_password)?;
 
   let admin = db
     .user()

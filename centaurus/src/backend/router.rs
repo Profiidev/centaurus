@@ -22,7 +22,7 @@ where
   #[cfg(feature = "metrics")]
   let handle = init_metrics(metrics_config.metrics_name.clone());
 
-  let mut rate_limiter = RateLimiter::default();
+  let mut rate_limiter = RateLimiter::new(&config.base().trusted_proxies);
   let api_router = router(&mut rate_limiter);
   rate_limiter.init();
 
