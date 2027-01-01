@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.18.1] - 2027-01-01
+
+### 🐛 Bug Fixes
+
+- *(deps)* Update all non-major dependencies ([#237](https://github.com/Profiidev/centaurus/pull/237))
+
+
+
 ## [0.18.0] - 2026-12-23
 
 ### 🚀 Features
